@@ -50,70 +50,119 @@ jobs:
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-              echo "Restored debug.keystore from repository file."
-            elif [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-              printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-              echo "Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          set -o pipefail
+          {
+            echo "=== Restore or generate debug keystore ==="
+            if [ -f debug.keystore ]; then
+              echo "Using existing debug.keystore file."
             else
-              echo "::warning::debug.keystore.base64 not found; generating a debug keystore so the build can succeed. Add DEBUG_KEYSTORE_BASE64 in repository Secrets to keep the same APK signature across updates."
-              keytool -genkeypair \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              RESTORED=0
+              if [ -f debug.keystore.base64 ]; then
+                if tr -cd 'A-Za-z0-9+/=' < debug.keystore.base64 | base64 -d > debug.keystore.tmp 2>/dev/null \
+                  && [ -s debug.keystore.tmp ] \
+                  && keytool -list -keystore debug.keystore.tmp -storepass android >/dev/null 2>&1; then
+                  mv debug.keystore.tmp debug.keystore
+                  RESTORED=1
+                  echo "Restored valid debug.keystore from repository file."
+                else
+                  rm -f debug.keystore.tmp
+                  echo "::warning::debug.keystore.base64 exists but could not be decoded as a valid keystore; trying fallback."
+                fi
+              fi
+
+              if [ "$RESTORED" -eq 0 ] && [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+                if printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -cd 'A-Za-z0-9+/=' | base64 -d > debug.keystore.tmp 2>/dev/null \
+                  && [ -s debug.keystore.tmp ] \
+                  && keytool -list -keystore debug.keystore.tmp -storepass android >/dev/null 2>&1; then
+                  mv debug.keystore.tmp debug.keystore
+                  RESTORED=1
+                  echo "Restored valid debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+                else
+                  rm -f debug.keystore.tmp
+                  echo "::warning::DEBUG_KEYSTORE_BASE64 secret is invalid or incomplete; generating a debug keystore instead."
+                fi
+              fi
+
+              if [ "$RESTORED" -eq 0 ]; then
+                echo "::warning::No valid debug keystore provided; generating a debug keystore so the build can succeed."
+                keytool -genkeypair \
+                  -keystore debug.keystore \
+                  -storepass android \
+                  -alias androiddebugkey \
+                  -keypass android \
+                  -keyalg RSA \
+                  -keysize 2048 \
+                  -validity 10000 \
+                  -dname "CN=Android Debug,O=Android,C=US"
+              fi
             fi
             ls -la debug.keystore
-          fi
+          } 2>&1 | tee -a step-diag.log
 
       - name: Resolve version tag
         id: version
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          TAG="$(echo "$TAG" | tr -d '[:space:]')"
-          VERSION_NAME="${TAG#v}"
-          VERSION_NAME="${VERSION_NAME#V}"
-          VERSION_CODE=$(( GITHUB_RUN_NUMBER + 1 ))
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          set -o pipefail
+          {
+            echo "=== Resolve version tag ==="
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              TAG="${{ github.event.inputs.tag_name }}"
+            else
+              TAG="${GITHUB_REF_NAME}"
+            fi
+            TAG="$(printf '%s' "$TAG" | tr -d '[:space:]')"
+            if [ -z "$TAG" ]; then
+              TAG="v1.1"
+            fi
+            VERSION_NAME="${TAG#v}"
+            VERSION_NAME="${VERSION_NAME#V}"
+            VERSION_CODE=$(( GITHUB_RUN_NUMBER + 1 ))
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+            echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
 
-          sed -i -E "s/versionCode = [0-9]+/versionCode = ${VERSION_CODE}/" app/build.gradle.kts
-          sed -i -E "s/versionName = \"[^\"]+\"/versionName = \"${VERSION_NAME}\"/" app/build.gradle.kts
-          echo "Building versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+            if [ ! -f app/build.gradle.kts ]; then
+              echo "::error::Missing app/build.gradle.kts! Repository root contents:"
+              ls -la
+              exit 1
+            fi
+            sed -i -E "s|versionCode = [0-9]+|versionCode = ${VERSION_CODE}|" app/build.gradle.kts
+            sed -i -E "s|versionName = \"[^\"]+\"|versionName = \"${VERSION_NAME}\"|" app/build.gradle.kts
+            echo "Building versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+          } 2>&1 | tee -a step-diag.log
 
       - name: Build APK
         env:
           JAVA_TOOL_OPTIONS: "-Djava.awt.headless=true"
         run: |
           set -o pipefail
+          if [ ! -f gradlew ]; then
+            echo "::error::Missing gradlew in repository root!" | tee gradle-build.log
+            ls -la | tee -a gradle-build.log
+            exit 1
+          fi
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace 2>&1 | tee gradle-build.log
 
       - name: Report build failure details
         if: failure()
         run: |
-          echo "### Gradle Build Error Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Build Failure Summary" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           if [ -f gradle-build.log ]; then
-            MATCHES="$(grep -n -C 2 -E 'FAILURE:|What went wrong:|> Task .* FAILED|^e: ' gradle-build.log | tail -n 80 || true)"
+            MATCHES="$(grep -n -C 2 -E 'FAILURE:|What went wrong:|> Task .* FAILED|^e: |::error::' gradle-build.log | tail -n 80 || true)"
             if [ -n "$MATCHES" ]; then
               printf '%s\n' "$MATCHES" >> "$GITHUB_STEP_SUMMARY"
             else
               tail -n 80 gradle-build.log >> "$GITHUB_STEP_SUMMARY"
             fi
+          elif [ -f step-diag.log ]; then
+            echo "Failed BEFORE Gradle build started. Last diagnostic output:" >> "$GITHUB_STEP_SUMMARY"
+            tail -n 60 step-diag.log >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "gradle-build.log was not created." >> "$GITHUB_STEP_SUMMARY"
+            echo "Failed before keystore/version steps. Repository root:" >> "$GITHUB_STEP_SUMMARY"
+            ls -la >> "$GITHUB_STEP_SUMMARY"
           fi
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
