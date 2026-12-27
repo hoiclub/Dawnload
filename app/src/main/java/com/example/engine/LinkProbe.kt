@@ -126,16 +126,25 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
         val expectsMedia = suggestedMimeType?.let {
             it.startsWith("video/", true) || it.startsWith("audio/", true)
         } == true
-        val refererModes = if (!referer.isNullOrBlank()) listOf<String?>(referer, null) else listOf<String?>(null)
+        val origin = MediaExtractor.deriveOrigin(referer)
+        val headerModes = buildList<Pair<String?, String?>> {
+            if (!referer.isNullOrBlank()) {
+                add(referer to null)
+                if (origin != null) add(referer to origin)
+                add(null to null)
+            } else {
+                add(null to null)
+            }
+        }
 
-        fun isInvalidMediaResponse(respMime: String): Boolean {
+        fun isSuspiciousMediaMime(respMime: String): Boolean {
             if (!expectsMedia) return false
             val m = respMime.lowercase()
             return m.startsWith("text/") || m.contains("html") || m.contains("json") || m.startsWith("image/")
         }
 
         var headAttempt: ProbeResult? = null
-        for (ref in refererModes) {
+        for ((ref, org) in headerModes) {
             val res = runCatching {
                 val req = Request.Builder()
                     .url(url)
@@ -143,6 +152,7 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                     .header("User-Agent", ua)
                     .apply {
                         if (!ref.isNullOrBlank()) header("Referer", ref)
+                        if (!org.isNullOrBlank()) header("Origin", org)
                         if (!cookie.isNullOrBlank()) header("Cookie", cookie)
                     }
                     .build()
@@ -152,7 +162,7 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                     val disposition = resp.header("Content-Disposition")
                     val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
                         ?: suggestedMimeType ?: "application/octet-stream"
-                    if (isInvalidMediaResponse(contentType)) return@use null
+                    if (isSuspiciousMediaMime(contentType)) return@use null
                     val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                     val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                     val etag = resp.header("ETag")
@@ -181,16 +191,17 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
         }
 
         var lastRangeResult: ProbeResult? = null
-        for (ref in refererModes) {
+        for ((ref, org) in headerModes) {
             val res = runCatching {
                 val req = Request.Builder()
                     .url(url)
                     .get()
                     .header("User-Agent", ua)
-                    .header("Range", "bytes=0-0")
+                    .header("Range", "bytes=0-4095")
                     .header("Accept", "*/*")
                     .apply {
                         if (!ref.isNullOrBlank()) header("Referer", ref)
+                        if (!org.isNullOrBlank()) header("Origin", org)
                         if (!cookie.isNullOrBlank()) header("Cookie", cookie)
                     }
                     .build()
@@ -214,21 +225,6 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                     val disposition = resp.header("Content-Disposition")
                     val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
                         ?: suggestedMimeType ?: "application/octet-stream"
-                    if (isInvalidMediaResponse(contentType)) {
-                        return@use ProbeResult(
-                            resolvedUrl = resolved,
-                            fileName = Formatters.sanitizeFileName(
-                                suggestedFileName ?: resolved.substringAfterLast('/'),
-                                suggestedMimeType
-                            ),
-                            contentLength = -1L,
-                            supportsRanges = false,
-                            mimeType = suggestedMimeType ?: "application/octet-stream",
-                            etag = null,
-                            isSuccess = false,
-                            errorMessage = "Máy chủ trả về trang web thay vì tệp media ($contentType)"
-                        )
-                    }
                     val isPartial = resp.code == 206
                     val contentRange = resp.header("Content-Range")
                     val totalFromRange = contentRange?.substringAfterLast('/')?.toLongOrNull() ?: -1L
@@ -238,12 +234,59 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                     val name = Formatters.parseContentDispositionFileName(disposition)
                         ?: suggestedFileName?.takeIf { it.isNotBlank() }
                         ?: resolved.substringAfterLast('/').substringBefore('?').substringBefore('#')
+
+                    // Sniff first 4 KB to detect disguised HLS (#EXTM3U), DASH (<MPD), or PNG-wrapped MPEG-TS/MP4
+                    if (isSuspiciousMediaMime(contentType) || contentType.equals("application/octet-stream", true)) {
+                        val sample = runCatching { resp.peekBody(4096L).bytes() }.getOrDefault(ByteArray(0))
+                        if (MediaExtractor.isHlsPlaylistBytes(sample)) {
+                            return@use ProbeResult(
+                                resolvedUrl = resolved,
+                                fileName = Formatters.sanitizeFileName(name, "video/mp4"),
+                                contentLength = -1L,
+                                supportsRanges = true,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                etag = null,
+                                isSuccess = true
+                            )
+                        }
+                        if (MediaExtractor.isDashManifestBytes(sample)) {
+                            return@use ProbeResult(
+                                resolvedUrl = resolved,
+                                fileName = Formatters.sanitizeFileName(name, "video/mp4"),
+                                contentLength = -1L,
+                                supportsRanges = true,
+                                mimeType = "application/dash+xml",
+                                etag = null,
+                                isSuccess = true
+                            )
+                        }
+                        if (isSuspiciousMediaMime(contentType)) {
+                            val isRealDisguisedVideo = MediaExtractor.isMp4OrWebmMagic(sample) ||
+                                MediaExtractor.findMpegTsSyncOffset(sample) >= 0
+                            if (!isRealDisguisedVideo) {
+                                return@use ProbeResult(
+                                    resolvedUrl = resolved,
+                                    fileName = Formatters.sanitizeFileName(
+                                        suggestedFileName ?: resolved.substringAfterLast('/'),
+                                        suggestedMimeType
+                                    ),
+                                    contentLength = -1L,
+                                    supportsRanges = false,
+                                    mimeType = suggestedMimeType ?: "application/octet-stream",
+                                    etag = null,
+                                    isSuccess = false,
+                                    errorMessage = "Máy chủ trả về tệp ảnh/trang web thay vì video ($contentType)"
+                                )
+                            }
+                        }
+                    }
+
                     ProbeResult(
                         resolvedUrl = resolved,
                         fileName = Formatters.sanitizeFileName(name, contentType),
                         contentLength = contentLen,
                         supportsRanges = acceptRanges && contentLen > 0,
-                        mimeType = contentType,
+                        mimeType = if (isSuspiciousMediaMime(contentType)) (suggestedMimeType ?: "video/mp4") else contentType,
                         etag = etag,
                         isSuccess = true
                     )
@@ -266,7 +309,8 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
             lastRangeResult = res
             if (res.isSuccess) break
             val err = res.errorMessage.orEmpty()
-            if (!err.contains("403") && !err.contains("401")) break
+            val retryable = err.contains("403") || err.contains("401") || err.contains("image/", true) || err.contains("html", true) || err.contains("text/", true)
+            if (!retryable) break
         }
 
         val rangeAttempt = lastRangeResult ?: ProbeResult(

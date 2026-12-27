@@ -64,10 +64,18 @@ data class DetectedMediaItem(
                 .ifBlank { "media_${platform.name.lowercase()}" }
             val qualityTag = when {
                 extractAudioFromVideo -> "audio"
-                else -> qualityLabel
-                    .replace(" ", "_")
-                    .replace(Regex("[^a-zA-Z0-9_\\-]"), "")
-                    .take(20)
+                else -> {
+                    val ascii = java.text.Normalizer.normalize(
+                        qualityLabel.replace('đ', 'd').replace('Đ', 'D'),
+                        java.text.Normalizer.Form.NFD
+                    ).replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                    ascii
+                        .replace(Regex("[/\\s]+"), "_")
+                        .replace(Regex("[^a-zA-Z0-9_\\-]"), "")
+                        .replace(Regex("_+"), "_")
+                        .trim('_')
+                        .take(20)
+                }
             }
             val ext = when {
                 extractAudioFromVideo -> "m4a"
@@ -127,6 +135,84 @@ object MediaExtractor {
         return JUNK_MEDIA_MARKERS.any { lower.contains(it) }
     }
 
+    /**
+     * Checks if raw bytes start with an HLS playlist header (#EXTM3U), ignoring optional UTF-8 BOM/whitespace.
+     */
+    fun isHlsPlaylistBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 7) return false
+        var idx = 0
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            idx = 3
+        }
+        val sampleLen = minOf(bytes.size - idx, 64)
+        val head = String(bytes, idx, sampleLen, Charsets.UTF_8).trimStart()
+        return head.startsWith("#EXTM3U")
+    }
+
+    fun isDashManifestBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val sampleLen = minOf(bytes.size, 512)
+        val head = String(bytes, 0, sampleLen, Charsets.UTF_8)
+        return head.contains("<MPD", ignoreCase = true)
+    }
+
+    fun isMp4OrWebmMagic(bytes: ByteArray): Boolean {
+        if (bytes.size >= 8) {
+            val box = String(bytes, 4, 4, Charsets.US_ASCII)
+            if (box == "ftyp" || box == "moov" || box == "styp" || box == "mdat") return true
+        }
+        if (bytes.size >= 4 &&
+            bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() &&
+            bytes[2] == 0xDF.toByte() && bytes[3] == 0xA3.toByte()
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Detects valid MPEG-TS packet sync bytes (0x47 spaced 188 bytes apart, 3 consecutive packets).
+     * Returns 0 for normal TS, >0 when a fake image header (e.g. PNG/GIF/BMP used by anime CDNs)
+     * is prepended before the TS stream, or -1 if no valid TS sequence is found.
+     */
+    fun findMpegTsSyncOffset(bytes: ByteArray, maxScan: Int = 8192): Int {
+        val packetSize = 188
+        val requiredSyncs = 3
+        val minRemaining = packetSize * (requiredSyncs - 1) + 1
+        if (bytes.size < minRemaining) return -1
+        val limit = minOf(maxScan, bytes.size - minRemaining)
+        var i = 0
+        while (i <= limit) {
+            if (bytes[i] == 0x47.toByte() &&
+                bytes[i + packetSize] == 0x47.toByte() &&
+                bytes[i + packetSize * 2] == 0x47.toByte()
+            ) {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * Strips a fake prepended image header from disguised MPEG-TS segments while leaving normal segments untouched.
+     */
+    fun stripDisguisedImageHeaderIfTs(bytes: ByteArray): ByteArray {
+        val offset = findMpegTsSyncOffset(bytes)
+        return if (offset > 0 && offset < bytes.size) {
+            bytes.copyOfRange(offset, bytes.size)
+        } else {
+            bytes
+        }
+    }
+
+    fun isDisguisedMediaBytes(bytes: ByteArray): Boolean {
+        return isHlsPlaylistBytes(bytes) ||
+            isDashManifestBytes(bytes) ||
+            isMp4OrWebmMagic(bytes) ||
+            findMpegTsSyncOffset(bytes) >= 0
+    }
+
     fun deriveOrigin(referer: String?): String? {
         if (referer.isNullOrBlank()) return null
         return runCatching {
@@ -151,7 +237,8 @@ object MediaExtractor {
         userAgent: String?,
         referer: String?,
         cookie: String?,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        retryOnNonMediaBlock: Boolean = false
     ): okhttp3.Response {
         val ua = userAgent?.takeIf { it.isNotBlank() } ?: LinkProbe.DEFAULT_USER_AGENT
         val cleanRef = referer?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
@@ -164,7 +251,8 @@ object MediaExtractor {
         }
 
         var lastResp: okhttp3.Response? = null
-        for ((ref, org) in modes) {
+        for ((idx, mode) in modes.withIndex()) {
+            val (ref, org) = mode
             val req = Request.Builder()
                 .url(url)
                 .get()
@@ -179,6 +267,18 @@ object MediaExtractor {
                 .build()
             val resp = client.newCall(req).execute()
             if (resp.isSuccessful || resp.code == 206) {
+                val hasMoreModes = idx < modes.lastIndex
+                if (retryOnNonMediaBlock && hasMoreModes) {
+                    val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                    if (ct.startsWith("image/") || ct.contains("text/html")) {
+                        val sample = runCatching { resp.peekBody(4096L).bytes() }.getOrNull() ?: ByteArray(0)
+                        if (!isDisguisedMediaBytes(sample)) {
+                            lastResp?.close()
+                            lastResp = resp
+                            continue
+                        }
+                    }
+                }
                 lastResp?.close()
                 return resp
             }
@@ -984,6 +1084,43 @@ object MediaExtractor {
                 mimeType = probeResult.mimeType.ifBlank { item.mimeType }
             )
         } else {
+            // Also check disguised streams directly when LinkProbe got image/* or text/*
+            val err = probeResult.errorMessage.orEmpty()
+            if (err.contains("image/", true) || err.contains("text/", true) || err.contains("octet-stream", true)) {
+                val sniffed = runCatching {
+                    executeWithHeaderFallback(
+                        client = client,
+                        url = item.url,
+                        userAgent = item.userAgent,
+                        referer = item.referer,
+                        cookie = item.cookie,
+                        extraHeaders = mapOf("Range" to "bytes=0-4095")
+                    ).use { resp ->
+                        if (!resp.isSuccessful && resp.code != 206) return@use null
+                        val sample = resp.peekBody(4096L).bytes()
+                        when {
+                            isHlsPlaylistBytes(sample) -> item.copy(
+                                contentLength = -1L,
+                                isEstimatedSize = false,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                isHls = true,
+                                isDash = false,
+                                qualityLabel = "HLS Stream"
+                            )
+                            isDashManifestBytes(sample) -> item.copy(
+                                contentLength = -1L,
+                                isEstimatedSize = false,
+                                mimeType = "application/dash+xml",
+                                isHls = false,
+                                isDash = true,
+                                qualityLabel = "DASH Stream"
+                            )
+                            else -> null
+                        }
+                    }
+                }.getOrNull()
+                if (sniffed != null) return@withContext sniffed
+            }
             item
         }
     }

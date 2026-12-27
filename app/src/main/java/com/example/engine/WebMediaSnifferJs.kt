@@ -228,6 +228,17 @@ object WebMediaSnifferJs {
                   }
                 } catch (e) {}
               });
+
+              // Scan server/quality switcher elements that embed direct media URLs in data-* attributes
+              doc.querySelectorAll('button, li, div, a').forEach(function(el) {
+                ['data-src', 'data-url', 'data-file', 'data-hls', 'data-m3u8'].forEach(function(attr) {
+                  var val = el.getAttribute(attr);
+                  if (val && /\.(?:m3u8|mpd|mp4|webm)(?:\?|$)/i.test(val)) {
+                    var lbl = (el.getAttribute('data-quality') || el.getAttribute('data-label') || el.getAttribute('data-res') || '').trim();
+                    addFromSourceObj({ url: val, label: lbl, type: (attr === 'data-hls' || attr === 'data-m3u8') ? 'hls' : '' }, pageDuration);
+                  }
+                });
+              });
             }
 
             scanDoc(document);
@@ -257,6 +268,56 @@ object WebMediaSnifferJs {
                     addFromSourceObj({ src: p.currentSrc() }, dur);
                   }
                 });
+              }
+            } catch (e) {}
+
+            // ArtPlayer (popular on Asian/anime streaming sites)
+            try {
+              if (window.art && window.art.option) {
+                var ao = window.art.option;
+                if (ao.url) addFromSourceObj({ url: ao.url, type: ao.type || '' }, pageDuration);
+                if (window.art.url && window.art.url !== ao.url) addFromSourceObj({ url: window.art.url }, pageDuration);
+                if (Array.isArray(ao.quality)) {
+                  ao.quality.forEach(function(qi) {
+                    if (qi && qi.url) {
+                      addFromSourceObj({ url: qi.url, label: qi.html || qi.name || '', type: qi.type || '' }, pageDuration);
+                    }
+                  });
+                }
+              }
+            } catch (e) {}
+
+            // DPlayer (popular on Asian/anime streaming sites)
+            try {
+              if (window.dp && window.dp.options && window.dp.options.video) {
+                var dv = window.dp.options.video;
+                if (dv.url) addFromSourceObj({ url: dv.url, type: dv.type || '' }, pageDuration);
+                if (Array.isArray(dv.quality)) {
+                  dv.quality.forEach(function(qi) {
+                    if (qi && qi.url) {
+                      addFromSourceObj({ url: qi.url, label: qi.name || '', type: qi.type || '' }, pageDuration);
+                    }
+                  });
+                }
+              }
+            } catch (e) {}
+
+            // Hls.js live instance (master URL & ABR levels)
+            try {
+              if (window.hls) {
+                if (window.hls.url) {
+                  addFromSourceObj({ url: window.hls.url, type: 'hls' }, pageDuration);
+                }
+                if (Array.isArray(window.hls.levels)) {
+                  window.hls.levels.forEach(function(lv) {
+                    if (!lv) return;
+                    var lvUrl = Array.isArray(lv.url) ? lv.url[0] : lv.url;
+                    if (lvUrl) {
+                      var lh = (lv.width && lv.height) ? Math.min(lv.width, lv.height) : (lv.height || 0);
+                      add(lvUrl, lh > 0 ? (formatQualityLabel('', lh) + ' (HLS)') : 'HLS Stream', lh, 'application/vnd.apple.mpegurl', -1, false, pageTitle, pageDuration, lv.bitrate || -1);
+                    }
+                  });
+                }
               }
             } catch (e) {}
 
@@ -641,6 +702,25 @@ object WebMediaSnifferJs {
                       cnt++;
                     }
                     if (found.length > 0) recordHookMedia(found);
+                  });
+                  return;
+                }
+
+                // 4. Detect disguised HLS (#EXTM3U) or DASH (<MPD) served as text/plain, octet-stream, image/*, or empty Content-Type
+                var pathOnly = lu.split('?')[0].split('#')[0];
+                var isStaticSkip = /\.(jpg|jpeg|webp|gif|svg|ico|woff|woff2|css|js|ts|m4s|vtt|srt|ass)$/.test(pathOnly) ||
+                  /\/(?:thumb|poster|avatar|logo|icon|banner|sprite)/.test(pathOnly);
+                var isDisguisableMime = !ct || ct.indexOf('text/plain') !== -1 || ct.indexOf('octet-stream') !== -1 || ct.indexOf('image/') === 0;
+                if (isDisguisableMime && !isStaticSkip && (!isFinite(clen) || clen <= 0 || clen < 512000)) {
+                  textGetter(function(txt) {
+                    if (!txt || txt.length > 512000) return;
+                    var head = txt.replace(/^\uFEFF/, '').trimStart();
+                    if (head.indexOf('#EXTM3U') === 0) {
+                      var hq2 = guessQ(u);
+                      recordHookMedia([{ url: u, quality: hq2[1] > 0 ? (hq2[0] + ' (HLS)') : 'HLS Stream', height: hq2[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                    } else if (head.length < 400000 && head.indexOf('<MPD') !== -1) {
+                      recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                    }
                   });
                 }
               } catch (e) {}

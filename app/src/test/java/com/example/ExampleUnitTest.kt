@@ -539,4 +539,65 @@ class ExampleUnitTest {
         assertEquals(240, mp4240!!.resolutionHeight)
         assertEquals("240p", mp4240.qualityLabel)
     }
+
+    @Test
+    fun `disguised hls dash mp4 webm and mpeg ts detection and fake png stripping`() {
+        // Plain and UTF-8 BOM HLS playlists
+        assertTrue(MediaExtractor.isHlsPlaylistBytes("#EXTM3U\n#EXT-X-TARGETDURATION:6\n".toByteArray(Charsets.UTF_8)))
+        val bomHls = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), ' '.code.toByte()) +
+            "#EXTM3U\nseg1.png\n".toByteArray(Charsets.UTF_8)
+        assertTrue(MediaExtractor.isHlsPlaylistBytes(bomHls))
+        val fakePngOnly = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(600) { 0x11 }
+        assertFalse(MediaExtractor.isHlsPlaylistBytes(fakePngOnly))
+
+        // DASH MPD detection
+        assertTrue(MediaExtractor.isDashManifestBytes("<?xml version=\"1.0\"?><MPD mediaPresentationDuration=\"PT10S\"></MPD>".toByteArray(Charsets.UTF_8)))
+        assertFalse(MediaExtractor.isDashManifestBytes(fakePngOnly))
+
+        // MP4 ftyp and WebM EBML magic detection
+        val mp4Head = byteArrayOf(0x00, 0x00, 0x00, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        val webmHead = byteArrayOf(0x1A.toByte(), 0x45.toByte(), 0xDF.toByte(), 0xA3.toByte(), 0x01, 0x00)
+        assertTrue(MediaExtractor.isMp4OrWebmMagic(mp4Head))
+        assertTrue(MediaExtractor.isMp4OrWebmMagic(webmHead))
+        assertFalse(MediaExtractor.isMp4OrWebmMagic(fakePngOnly))
+
+        // Real PNG without 0x47 TS sync bytes must return -1 and stay untouched
+        assertEquals(-1, MediaExtractor.findMpegTsSyncOffset(fakePngOnly))
+        assertEquals(fakePngOnly.size, MediaExtractor.stripDisguisedImageHeaderIfTs(fakePngOnly).size)
+
+        // Fake 70-byte PNG header prepended before 4 x 188-byte MPEG-TS packets
+        val fakeHeaderLen = 70
+        val tsPayloadLen = 4 * 188
+        val disguisedTs = ByteArray(fakeHeaderLen + tsPayloadLen) { 0x22 }
+        disguisedTs[0] = 0x89.toByte()
+        disguisedTs[1] = 0x50
+        disguisedTs[2] = 0x4E
+        disguisedTs[3] = 0x47
+        for (pkt in 0 until 4) {
+            disguisedTs[fakeHeaderLen + pkt * 188] = 0x47
+        }
+        assertEquals(fakeHeaderLen, MediaExtractor.findMpegTsSyncOffset(disguisedTs))
+        assertTrue(MediaExtractor.isDisguisedMediaBytes(disguisedTs))
+        val stripped = MediaExtractor.stripDisguisedImageHeaderIfTs(disguisedTs)
+        assertEquals(tsPayloadLen, stripped.size)
+        assertEquals(0x47.toByte(), stripped[0])
+        assertEquals(0x47.toByte(), stripped[188])
+    }
+
+    @Test
+    fun `suggested filename normalizes vietnamese diacritics cleanly`() {
+        val item = com.example.engine.DetectedMediaItem(
+            url = "https://cdn.example.org/videos/ep152.mp4",
+            title = "Tiên Nghịch Tập 152 Thuyết Minh | HOATHINH3D",
+            qualityLabel = "Gốc / Auto",
+            mimeType = "video/mp4",
+            format = "MP4",
+            platform = MediaPlatform.WEB
+        )
+        val fileName = item.suggestedFileName
+        assertTrue("Expected Goc_Auto in $fileName", fileName.contains("Goc_Auto"))
+        assertFalse("Unexpected mangled Gc__Auto in $fileName", fileName.contains("Gc__Auto"))
+        assertTrue(fileName.endsWith(".mp4"))
+    }
 }
+
