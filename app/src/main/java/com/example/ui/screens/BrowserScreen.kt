@@ -618,6 +618,10 @@ fun BrowserScreen(
                             }
                             TextButton(
                                 onClick = {
+                                    if (detectedMedia.isEmpty()) {
+                                        latestOnForceRescanUrl(currentUrl, pageTitle)
+                                    }
+                                    webView.evaluateJavascript(MediaExtractor.BROWSER_SPA_AND_PLAYER_HOOK_JS, null)
                                     webView.evaluateJavascript(MediaExtractor.BROWSER_MEDIA_SCAN_JS, null)
                                     showQualitySheet = true
                                 }
