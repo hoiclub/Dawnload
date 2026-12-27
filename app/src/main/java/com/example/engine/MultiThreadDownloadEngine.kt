@@ -519,25 +519,45 @@ class MultiThreadDownloadEngine(
     private suspend fun executeDownload(
         taskId: Long,
         wifiOnly: Boolean,
-        hasRetriedRefresh: Boolean = false
+        failedClients: MutableSet<String> = mutableSetOf(),
+        retryCount: Int = 0
     ) {
         val snapshot = repository.getDownload(taskId)?.task
         try {
             executeDownloadInternal(taskId, wifiOnly)
         } catch (ex: HttpForbiddenException) {
             val currentTask = repository.getDownload(taskId)?.task ?: snapshot
-            if (!hasRetriedRefresh && currentTask != null && refreshYouTubeTaskOn403(currentTask).first) {
-                executeDownload(taskId, wifiOnly, hasRetriedRefresh = true)
-            } else {
-                throw ex
+            val maxRetries = 3
+            if (retryCount < maxRetries && currentTask != null) {
+                MediaExtractor.extractGoogleVideoClient(currentTask.url)?.let { failedClients.add(it) }
+                currentTask.secondaryAudioUrl?.let { sec ->
+                    MediaExtractor.extractGoogleVideoClient(sec)?.let { failedClients.add(it) }
+                }
+                val isYouTube = listOfNotNull(currentTask.sourcePageUrl, currentTask.referer, currentTask.url)
+                    .any { YouTubeExtractor.extractVideoId(it) != null }
+                if (isYouTube && refreshYouTubeTaskOn403(
+                        task = currentTask,
+                        excludedClients = failedClients.toSet()
+                    ).first
+                ) {
+                    executeDownload(
+                        taskId = taskId,
+                        wifiOnly = wifiOnly,
+                        failedClients = failedClients,
+                        retryCount = retryCount + 1
+                    )
+                    return
+                }
             }
+            throw ex
         }
     }
 
     private suspend fun refreshYouTubeTaskOn403(
         task: DownloadEntity,
         allowSameUrl: Boolean = false,
-        keepCompatibleSegments: Boolean = false
+        keepCompatibleSegments: Boolean = false,
+        excludedClients: Set<String> = emptySet()
     ): Pair<Boolean, Boolean> {
         val ytPageUrl = listOfNotNull(task.sourcePageUrl, task.referer, task.url)
             .firstOrNull { YouTubeExtractor.extractVideoId(it) != null } ?: return false to false
@@ -545,7 +565,8 @@ class MultiThreadDownloadEngine(
         val freshStreams = YouTubeExtractor.extractStreams(
             client = client,
             pageUrl = ytPageUrl,
-            fallbackTitle = task.fileName.substringBeforeLast('.')
+            fallbackTitle = task.fileName.substringBeforeLast('.'),
+            excludedClients = excludedClients
         )
         if (freshStreams.isEmpty()) return false to false
 
@@ -561,16 +582,18 @@ class MultiThreadDownloadEngine(
             videoCandidates.minByOrNull { kotlin.math.abs(it.resolutionHeight - targetHeight) }
         } ?: return false to false
 
+        val isGoogleVideo = MediaExtractor.isGoogleVideoPlaybackUrl(chosen.url)
         val needsPostProcess = chosen.extractAudioFromVideo || !chosen.companionAudioUrl.isNullOrBlank()
         val existingSegments = if (keepCompatibleSegments) repository.getSegments(task.id) else emptyList()
         val canKeep = keepCompatibleSegments &&
             !needsPostProcess &&
             !chosen.isHls &&
+            (!isGoogleVideo || existingSegments.size <= 1) &&
             canPreservePartialProgress(
                 task = task,
                 existingSegments = existingSegments,
                 newTotalBytes = chosen.contentLength,
-                newSupportsRanges = true,
+                newSupportsRanges = !isGoogleVideo,
                 newEtag = null
             )
 
@@ -578,6 +601,7 @@ class MultiThreadDownloadEngine(
             task.copy(
                 url = chosen.url,
                 mimeType = chosen.mimeType,
+                supportsRanges = if (isGoogleVideo) false else task.supportsRanges,
                 userAgent = chosen.userAgent,
                 referer = chosen.referer,
                 cookie = chosen.cookie,
@@ -592,7 +616,7 @@ class MultiThreadDownloadEngine(
                 mimeType = chosen.mimeType,
                 totalBytes = if (needsPostProcess || chosen.isHls) -1L else chosen.contentLength,
                 downloadedBytes = 0L,
-                supportsRanges = true,
+                supportsRanges = !isGoogleVideo,
                 userAgent = chosen.userAgent,
                 referer = chosen.referer,
                 cookie = chosen.cookie,
@@ -665,27 +689,43 @@ class MultiThreadDownloadEngine(
             targetFile
         }
 
+        val isGoogleVideo = MediaExtractor.isGoogleVideoPlaybackUrl(task.url)
         var segments = withSegments.segments.sortedBy { it.segmentIndex }
         val minChunkSize = 64L * 1024L
-        val hostMaxThreads = if (MediaExtractor.isGoogleVideoPlaybackUrl(task.url)) {
-            minOf(task.threadCount, 3)
-        } else {
-            task.threadCount
-        }
-        val effectiveThreads = if (task.supportsRanges && task.totalBytes >= 256L * 1024L) {
+        val hostMaxThreads = if (isGoogleVideo) 1 else task.threadCount
+        val effectiveThreads = if (!isGoogleVideo && task.supportsRanges && task.totalBytes >= 256L * 1024L) {
             val maxBySize = (task.totalBytes / minChunkSize).toInt().coerceAtLeast(1)
             hostMaxThreads.coerceIn(1, minOf(16, maxBySize))
         } else {
             1
         }
 
-        if (segments.isEmpty()) {
+        // Collapse legacy multi-segment googlevideo.com tasks (e.g. 3 threads stored in Room)
+        // into a single sequential connection to avoid concurrent-range HTTP 403 rejections.
+        if (isGoogleVideo && segments.size > 1) {
+            runCatching {
+                if (downloadTargetFile.exists()) downloadTargetFile.delete()
+            }
+            segments = buildSegments(taskId, task.totalBytes, 1)
+            repository.replaceSegments(taskId, segments)
+            segments = repository.getSegments(taskId).sortedBy { it.segmentIndex }
+            repository.updateMetadata(
+                taskId = taskId,
+                totalBytes = task.totalBytes,
+                supportsRanges = false,
+                fileName = task.fileName,
+                mimeType = task.mimeType,
+                etag = task.etag
+            )
+            repository.updateProgress(taskId, 0L, 0L)
+            task = task.copy(supportsRanges = false, downloadedBytes = 0L)
+        } else if (segments.isEmpty()) {
             segments = buildSegments(taskId, task.totalBytes, effectiveThreads)
             repository.replaceSegments(taskId, segments)
             segments = repository.getSegments(taskId).sortedBy { it.segmentIndex }
         }
 
-        if (task.totalBytes > 0L) {
+        if (!isGoogleVideo && task.totalBytes > 0L) {
             RandomAccessFile(downloadTargetFile, "rw").use { raf ->
                 if (raf.length() != task.totalBytes) {
                     raf.setLength(task.totalBytes)
@@ -699,7 +739,7 @@ class MultiThreadDownloadEngine(
         segments.forEachIndexed { idx, seg -> segmentProgress.set(idx, seg.downloadedBytes) }
 
         val ua = task.userAgent?.takeIf { it.isNotBlank() } ?: LinkProbe.DEFAULT_USER_AGENT
-        val canMultiThread = task.supportsRanges && task.totalBytes > 0L && segments.size > 1
+        val canMultiThread = !isGoogleVideo && task.supportsRanges && task.totalBytes > 0L && segments.size > 1
 
         coroutineScope {
             val tickerJob = launch {
@@ -763,7 +803,7 @@ class MultiThreadDownloadEngine(
                     }
                 } else {
                     val seg = segments.first()
-                    if (task.supportsRanges && task.totalBytes > 0L) {
+                    if (!isGoogleVideo && task.supportsRanges && task.totalBytes > 0L) {
                         val ok = downloadSegmentRange(
                             task = task,
                             segment = seg,
@@ -1192,56 +1232,17 @@ class MultiThreadDownloadEngine(
     ) = coroutineScope {
         targetFile.parentFile?.mkdirs()
         if (MediaExtractor.isGoogleVideoPlaybackUrl(url)) {
-            val knownLen = MediaExtractor.extractGoogleVideoContentLength(url)
-            val chunkBytes = 2L * 1024L * 1024L
-            var offset = 0L
-            RandomAccessFile(targetFile, "rw").use { raf ->
-                raf.setLength(0L)
-                val buffer = ByteArray(32 * 1024)
-                while (isActive) {
-                    val endByte = if (knownLen > 0L) {
-                        minOf(offset + chunkBytes - 1L, knownLen - 1L)
-                    } else {
-                        offset + chunkBytes - 1L
-                    }
-                    if (knownLen > 0L && offset >= knownLen) break
-                    val chunkUrl = MediaExtractor.withGoogleVideoRange(url, offset, endByte)
-                    val req = Request.Builder()
-                        .url(chunkUrl)
-                        .get()
-                        .apply {
-                            MediaExtractor.applyGoogleVideoHeaders(this, url, userAgent, referer, cookie)
-                        }
-                        .build()
-                    var chunkRead = 0L
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.code in setOf(401, 403)) {
-                            throw HttpForbiddenException(resp.code, "Lỗi tải luồng âm thanh kèm theo (HTTP ${resp.code})")
-                        }
-                        if (!resp.isSuccessful && resp.code != 206) {
-                            throw IllegalStateException("Lỗi tải luồng âm thanh kèm theo (HTTP ${resp.code})")
-                        }
-                        val respMime = resp.header("Content-Type").orEmpty().lowercase()
-                        if (respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json")) {
-                            throw IllegalStateException("Luồng âm thanh trả về dữ liệu không hợp lệ ($respMime)")
-                        }
-                        val body = resp.body ?: throw IllegalStateException("Phản hồi âm thanh rỗng")
-                        raf.seek(offset)
-                        body.byteStream().use { input ->
-                            while (isActive) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                raf.write(buffer, 0, read)
-                                chunkRead += read
-                            }
-                        }
-                    }
-                    if (chunkRead <= 0L) break
-                    offset += chunkRead
-                    val requestedSize = (endByte - (offset - chunkRead)) + 1L
-                    if (knownLen <= 0L && chunkRead < requestedSize) break
-                }
-            }
+            downloadGoogleVideoWithFallback(
+                url = url,
+                targetFile = targetFile,
+                userAgent = userAgent,
+                referer = referer,
+                cookie = cookie,
+                fallbackTotalBytes = -1L,
+                errorPrefix = "Lỗi tải luồng âm thanh kèm theo",
+                onBytesWritten = {},
+                onTotalBytesKnown = null
+            )
             return@coroutineScope
         }
 
@@ -1296,14 +1297,7 @@ class MultiThreadDownloadEngine(
         }
         val currentStart = segment.startByte + segment.downloadedBytes
         if (MediaExtractor.isGoogleVideoPlaybackUrl(task.url)) {
-            return@coroutineScope downloadGoogleVideoSegment(
-                task = task,
-                segment = segment,
-                currentStart = currentStart,
-                targetFile = targetFile,
-                userAgent = userAgent,
-                onBytesWritten = onBytesWritten
-            )
+            return@coroutineScope false
         }
 
         val req = Request.Builder()
@@ -1359,67 +1353,188 @@ class MultiThreadDownloadEngine(
         true
     }
 
-    private suspend fun downloadGoogleVideoSegment(
-        task: DownloadEntity,
-        segment: DownloadSegmentEntity,
-        currentStart: Long,
+    private suspend fun downloadGoogleVideoWithFallback(
+        url: String,
         targetFile: File,
         userAgent: String,
-        onBytesWritten: (Long) -> Unit
-    ): Boolean = coroutineScope {
-        val segTotal = segment.totalSegmentBytes
-        val chunkBytes = 2L * 1024L * 1024L
-        var pos = currentStart
-        var writtenInSeg = segment.downloadedBytes
+        referer: String?,
+        cookie: String?,
+        fallbackTotalBytes: Long,
+        errorPrefix: String,
+        onBytesWritten: (Long) -> Unit,
+        onTotalBytesKnown: (suspend (Long) -> Unit)?
+    ) = coroutineScope {
+        val cleanUrl = MediaExtractor.cleanGoogleVideoUrl(url)
+        var knownLen = MediaExtractor.extractGoogleVideoContentLength(url)
+            .takeIf { it > 0L } ?: fallbackTotalBytes
         val buffer = ByteArray(32 * 1024)
+        var lastForbidden: HttpForbiddenException? = null
+        var offset = 0L
 
         RandomAccessFile(targetFile, "rw").use { raf ->
-            while (isActive && pos <= segment.endByte) {
-                val chunkEnd = minOf(pos + chunkBytes - 1L, segment.endByte)
-                val chunkUrl = MediaExtractor.withGoogleVideoRange(task.url, pos, chunkEnd)
+            raf.setLength(0L)
+
+            // Strategy 1: Plain streaming GET without range query param or Range header.
+            var plainFinished = false
+            try {
                 val req = Request.Builder()
-                    .url(chunkUrl)
+                    .url(cleanUrl)
                     .get()
                     .apply {
-                        MediaExtractor.applyGoogleVideoHeaders(this, task.url, userAgent, task.referer, task.cookie)
+                        MediaExtractor.applyGoogleVideoHeaders(this, url, userAgent, referer, cookie)
                     }
                     .build()
-
-                var chunkRead = 0L
                 client.newCall(req).execute().use { resp ->
                     if (resp.code in setOf(401, 403)) {
-                        throw HttpForbiddenException(resp.code, "Máy chủ trả về mã lỗi HTTP ${resp.code}")
+                        throw HttpForbiddenException(resp.code, "$errorPrefix HTTP ${resp.code}")
                     }
                     if (!resp.isSuccessful && resp.code != 206) {
-                        throw IllegalStateException("Máy chủ trả về mã lỗi HTTP ${resp.code}")
+                        throw IllegalStateException("$errorPrefix HTTP ${resp.code}")
                     }
                     val respMime = resp.header("Content-Type").orEmpty().lowercase()
                     if (respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json")) {
                         throw IllegalStateException("Máy chủ trả về trang web/lỗi thay vì file media ($respMime)")
                     }
                     val body = resp.body ?: throw IllegalStateException("Phản hồi rỗng từ máy chủ")
-                    raf.seek(pos)
+                    val contentLen = body.contentLength()
+                    if (knownLen <= 0L && contentLen > 0L) {
+                        knownLen = contentLen
+                        onTotalBytesKnown?.invoke(knownLen)
+                    }
+                    raf.seek(0L)
                     body.byteStream().use { input ->
                         while (isActive) {
                             val read = input.read(buffer)
                             if (read == -1) break
-                            val maxAllowed = if (segTotal > 0) (segTotal - writtenInSeg).toInt().coerceAtMost(read) else read
-                            if (maxAllowed > 0) {
-                                raf.write(buffer, 0, maxAllowed)
-                                writtenInSeg += maxAllowed
-                                chunkRead += maxAllowed
-                                onBytesWritten(writtenInSeg)
-                            }
-                            if (segTotal > 0 && writtenInSeg >= segTotal) break
+                            raf.write(buffer, 0, read)
+                            offset += read
+                            onBytesWritten(offset)
                         }
                     }
+                    plainFinished = offset > 0L && (knownLen <= 0L || offset >= knownLen)
                 }
-                if (chunkRead <= 0L) break
-                pos += chunkRead
-                if (segTotal > 0 && writtenInSeg >= segTotal) break
+            } catch (ex: HttpForbiddenException) {
+                lastForbidden = ex
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                // Fall back to sequential chunked modes below if plain GET drops before completing.
+            }
+            if (plainFinished) return@coroutineScope
+
+            // Strategy 2 (&range= query param) and Strategy 3 (HTTP Range: header) sequential 1 MB chunks.
+            val chunkBytes = 1024L * 1024L
+            val chunkModes = listOf(true, false) // true = &range= query param, false = HTTP Range header
+            for (useQueryRange in chunkModes) {
+                if (!isActive) return@coroutineScope
+                val modeStartOffset = offset
+                var modeSucceeded = false
+                try {
+                    while (isActive) {
+                        if (knownLen > 0L && offset >= knownLen) {
+                            modeSucceeded = true
+                            break
+                        }
+                        val endByte = if (knownLen > 0L) {
+                            minOf(offset + chunkBytes - 1L, knownLen - 1L)
+                        } else {
+                            offset + chunkBytes - 1L
+                        }
+                        val reqUrl = if (useQueryRange) {
+                            MediaExtractor.withGoogleVideoRange(url, offset, endByte)
+                        } else {
+                            cleanUrl
+                        }
+                        val req = Request.Builder()
+                            .url(reqUrl)
+                            .get()
+                            .apply {
+                                if (!useQueryRange) {
+                                    header("Range", "bytes=$offset-$endByte")
+                                }
+                                MediaExtractor.applyGoogleVideoHeaders(this, url, userAgent, referer, cookie)
+                            }
+                            .build()
+                        var chunkRead = 0L
+                        val reqStart = offset
+                        client.newCall(req).execute().use { resp ->
+                            if (resp.code in setOf(401, 403)) {
+                                throw HttpForbiddenException(resp.code, "$errorPrefix HTTP ${resp.code}")
+                            }
+                            if (resp.code == 416 && offset > 0L) {
+                                modeSucceeded = true
+                                return@use
+                            }
+                            if (!resp.isSuccessful && resp.code != 206) {
+                                throw IllegalStateException("$errorPrefix HTTP ${resp.code}")
+                            }
+                            val respMime = resp.header("Content-Type").orEmpty().lowercase()
+                            if (respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json")) {
+                                throw IllegalStateException("Máy chủ trả về trang web/lỗi thay vì file media ($respMime)")
+                            }
+                            val contentRangeTotal = resp.header("Content-Range")
+                                ?.substringAfter('/', "")
+                                ?.toLongOrNull()
+                                ?.takeIf { it > 0L }
+                            if (knownLen <= 0L && contentRangeTotal != null) {
+                                knownLen = contentRangeTotal
+                                onTotalBytesKnown?.invoke(knownLen)
+                            }
+                            val body = resp.body ?: throw IllegalStateException("Phản hồi rỗng từ máy chủ")
+                            if (resp.code == 200 && reqStart > 0L) {
+                                // Server ignored range and returned from byte 0; restart cleanly.
+                                raf.seek(0L)
+                                raf.setLength(0L)
+                                offset = 0L
+                            } else {
+                                raf.seek(reqStart)
+                            }
+                            body.byteStream().use { input ->
+                                while (isActive) {
+                                    val read = input.read(buffer)
+                                    if (read == -1) break
+                                    raf.write(buffer, 0, read)
+                                    chunkRead += read
+                                    onBytesWritten(offset + chunkRead)
+                                }
+                            }
+                            if (resp.code == 200) {
+                                offset = chunkRead
+                                modeSucceeded = true
+                                return@use
+                            }
+                        }
+                        if (modeSucceeded) break
+                        if (chunkRead <= 0L) {
+                            if (offset > 0L && (knownLen <= 0L || offset >= knownLen)) {
+                                modeSucceeded = true
+                            }
+                            break
+                        }
+                        val requestedSize = (endByte - reqStart) + 1L
+                        offset += chunkRead
+                        if (knownLen <= 0L && chunkRead < requestedSize) {
+                            modeSucceeded = true
+                            break
+                        }
+                    }
+                    if (modeSucceeded && (knownLen <= 0L || offset >= knownLen)) {
+                        return@coroutineScope
+                    }
+                } catch (ex: HttpForbiddenException) {
+                    lastForbidden = ex
+                    if (offset == modeStartOffset && modeStartOffset > 0L) {
+                        // Try next mode from the same offset before failing out to client rotation.
+                        continue
+                    }
+                } catch (ex: CancellationException) {
+                    throw ex
+                } catch (ex: Exception) {
+                    if (!useQueryRange) throw ex
+                }
             }
         }
-        true
+        throw lastForbidden ?: IllegalStateException("$errorPrefix HTTP 403")
     }
 
     private suspend fun downloadSingleStream(
@@ -1429,53 +1544,28 @@ class MultiThreadDownloadEngine(
         onBytesWritten: (Long) -> Unit
     ) = coroutineScope {
         if (MediaExtractor.isGoogleVideoPlaybackUrl(task.url)) {
-            val knownLen = MediaExtractor.extractGoogleVideoContentLength(task.url)
-            val chunkBytes = 2L * 1024L * 1024L
-            var offset = 0L
-            val buffer = ByteArray(32 * 1024)
-            RandomAccessFile(targetFile, "rw").use { raf ->
-                raf.setLength(0L)
-                while (isActive) {
-                    if (knownLen > 0L && offset >= knownLen) break
-                    val endByte = if (knownLen > 0L) minOf(offset + chunkBytes - 1L, knownLen - 1L) else offset + chunkBytes - 1L
-                    val chunkUrl = MediaExtractor.withGoogleVideoRange(task.url, offset, endByte)
-                    val req = Request.Builder()
-                        .url(chunkUrl)
-                        .get()
-                        .apply {
-                            MediaExtractor.applyGoogleVideoHeaders(this, task.url, userAgent, task.referer, task.cookie)
-                        }
-                        .build()
-                    var chunkRead = 0L
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.code in setOf(401, 403)) {
-                            throw HttpForbiddenException(resp.code, "Máy chủ trả về mã lỗi HTTP ${resp.code}")
-                        }
-                        if (!resp.isSuccessful && resp.code != 206) {
-                            throw IllegalStateException("Máy chủ trả về mã lỗi HTTP ${resp.code}")
-                        }
-                        val respMime = resp.header("Content-Type").orEmpty().lowercase()
-                        if (respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json")) {
-                            throw IllegalStateException("Máy chủ trả về trang web/lỗi thay vì file media ($respMime)")
-                        }
-                        val body = resp.body ?: throw IllegalStateException("Phản hồi rỗng từ máy chủ")
-                        raf.seek(offset)
-                        body.byteStream().use { input ->
-                            while (isActive) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                raf.write(buffer, 0, read)
-                                chunkRead += read
-                                onBytesWritten(offset + chunkRead)
-                            }
-                        }
+            downloadGoogleVideoWithFallback(
+                url = task.url,
+                targetFile = targetFile,
+                userAgent = userAgent,
+                referer = task.referer,
+                cookie = task.cookie,
+                fallbackTotalBytes = task.totalBytes,
+                errorPrefix = "Máy chủ trả về mã lỗi",
+                onBytesWritten = onBytesWritten,
+                onTotalBytesKnown = { len ->
+                    if (task.totalBytes <= 0L) {
+                        repository.updateMetadata(
+                            taskId = task.id,
+                            totalBytes = len,
+                            supportsRanges = false,
+                            fileName = task.fileName,
+                            mimeType = task.mimeType,
+                            etag = task.etag
+                        )
                     }
-                    if (chunkRead <= 0L) break
-                    val requestedSize = (endByte - offset) + 1L
-                    offset += chunkRead
-                    if (knownLen <= 0L && chunkRead < requestedSize) break
                 }
-            }
+            )
             return@coroutineScope
         }
 

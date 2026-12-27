@@ -346,4 +346,25 @@ class ExampleUnitTest {
         assertEquals("Download-v1.1.apk", com.example.update.AppUpdater.sanitizeApkFileName("Download-v1.1.apk"))
         assertEquals("my_app_v2.apk", com.example.update.AppUpdater.sanitizeApkFileName("my app/v2"))
     }
+
+    @Test
+    fun `googlevideo client extraction cleaning and excluded client rotation`() {
+        val rawUrl = "https://rr3---sn.googlevideo.com/videoplayback?expire=1700000000&itag=140&clen=49660559&c=android_vr&range=0-16383&rn=2&rbuf=500&bytestart=0&byteend=999"
+        assertEquals("ANDROID_VR", MediaExtractor.extractGoogleVideoClient(rawUrl))
+        assertEquals(null, MediaExtractor.extractGoogleVideoClient("https://rr3---sn.googlevideo.com/videoplayback?itag=140"))
+
+        val cleaned = MediaExtractor.cleanGoogleVideoUrl(rawUrl)
+        assertFalse(cleaned.contains("range="))
+        assertFalse(cleaned.contains("rn="))
+        assertFalse(cleaned.contains("rbuf="))
+        assertFalse(cleaned.contains("bytestart="))
+        assertFalse(cleaned.contains("byteend="))
+        assertTrue(cleaned.contains("c=android_vr"))
+        assertTrue(cleaned.contains("clen=49660559"))
+
+        assertFalse(com.example.engine.YouTubeExtractor.shouldSkipClient("ANDROID_VR", emptySet()))
+        assertTrue(com.example.engine.YouTubeExtractor.shouldSkipClient("ANDROID_VR", setOf("android_vr")))
+        assertTrue(com.example.engine.YouTubeExtractor.shouldSkipClient("ios", setOf("ANDROID_VR", "IOS")))
+        assertFalse(com.example.engine.YouTubeExtractor.shouldSkipClient("WEB_EMBEDDED_PLAYER", setOf("ANDROID_VR", "IOS")))
+    }
 }

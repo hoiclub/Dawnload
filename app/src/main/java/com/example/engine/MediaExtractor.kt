@@ -866,6 +866,12 @@ object MediaExtractor {
     fun extractGoogleVideoContentLength(url: String): Long =
         parseQueryParams(url)["clen"]?.toLongOrNull()?.takeIf { it > 0L } ?: -1L
 
+    fun extractGoogleVideoClient(url: String): String? =
+        parseQueryParams(url)["c"]?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+
+    fun cleanGoogleVideoUrl(url: String): String =
+        stripQueryParams(url, RANGE_NOISE_PARAMS)
+
     fun withGoogleVideoRange(url: String, startByte: Long, endByte: Long): String {
         val clean = stripQueryParams(url, RANGE_NOISE_PARAMS)
         val sep = if (clean.contains('?')) '&' else '?'
@@ -888,7 +894,7 @@ object MediaExtractor {
             if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
             return builder
         }
-        val clientParam = parseQueryParams(url)["c"]?.uppercase(Locale.US).orEmpty()
+        val clientParam = extractGoogleVideoClient(url).orEmpty()
         val isBrowserClient = clientParam in setOf("WEB", "MWEB", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "WEB_EMBEDDED_PLAYER")
         if (isBrowserClient) {
             val origin = if (clientParam == "MWEB") "https://m.youtube.com" else "https://www.youtube.com"

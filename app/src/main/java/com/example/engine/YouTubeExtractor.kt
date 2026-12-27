@@ -144,6 +144,31 @@ object YouTubeExtractor {
             }
         ),
         InnerTubeProfile(
+            name = "WEB_EMBEDDED_PLAYER",
+            clientId = "56",
+            clientVersion = "1.20250212.01.00",
+            userAgent = BROWSER_UA,
+            contextJson = { videoId, visitorData ->
+                JSONObject().apply {
+                    put("context", JSONObject().apply {
+                        put("client", JSONObject().apply {
+                            put("clientName", "WEB_EMBEDDED_PLAYER")
+                            put("clientVersion", "1.20250212.01.00")
+                            put("hl", "en")
+                            put("gl", "US")
+                            if (!visitorData.isNullOrBlank()) put("visitorData", visitorData)
+                        })
+                        put("thirdParty", JSONObject().apply {
+                            put("embedUrl", "https://www.youtube.com/")
+                        })
+                    })
+                    put("videoId", videoId)
+                    put("contentCheckOk", true)
+                    put("racyCheckOk", true)
+                }
+            }
+        ),
+        InnerTubeProfile(
             name = "ANDROID",
             clientId = "3",
             clientVersion = "20.10.38",
@@ -260,10 +285,17 @@ object YouTubeExtractor {
      * 2) Watch HTML ytInitialPlayerResponse + base.js signatureCipher decryption
      * 3) Public YouTube web-extractor backends (Piped, Invidious, Cobalt) in parallel
      */
+    fun shouldSkipClient(clientName: String, excludedClients: Set<String>): Boolean {
+        if (excludedClients.isEmpty()) return false
+        val normalized = clientName.uppercase(Locale.US)
+        return excludedClients.any { it.equals(normalized, ignoreCase = true) }
+    }
+
     suspend fun extractStreams(
         client: OkHttpClient,
         pageUrl: String,
-        fallbackTitle: String = ""
+        fallbackTitle: String = "",
+        excludedClients: Set<String> = emptySet()
     ): List<DetectedMediaItem> = withContext(Dispatchers.IO) {
         val videoId = extractVideoId(pageUrl) ?: return@withContext emptyList()
         val fastClient = client.newBuilder()
@@ -271,9 +303,10 @@ object YouTubeExtractor {
             .readTimeout(10, TimeUnit.SECONDS)
             .build()
 
-        // Tier 1: Direct InnerTube API with real visitorData
+        // Tier 1: Direct InnerTube API with real visitorData (skipping clients that returned 403)
         val visitorData = getOrFetchVisitorData(fastClient)
         for (profile in profiles) {
+            if (shouldSkipClient(profile.name, excludedClients)) continue
             val parsed = runCatching {
                 fetchPlayerResponse(fastClient, videoId, profile, visitorData)
             }.getOrNull() ?: continue
@@ -284,7 +317,8 @@ object YouTubeExtractor {
                 pageUrl = pageUrl,
                 fallbackTitle = fallbackTitle,
                 userAgent = profile.userAgent,
-                baseJsUrl = null
+                baseJsUrl = null,
+                excludedClients = excludedClients
             )
             if (items.isNotEmpty()) {
                 return@withContext items
@@ -292,11 +326,13 @@ object YouTubeExtractor {
         }
 
         // Tier 2: Watch HTML ytInitialPlayerResponse (+ base.js signatureCipher decryption)
-        val htmlItems = runCatching {
-            extractFromWatchHtml(fastClient, videoId, pageUrl, fallbackTitle)
-        }.getOrDefault(emptyList())
-        if (htmlItems.isNotEmpty()) {
-            return@withContext htmlItems
+        if (!shouldSkipClient("WEB", excludedClients)) {
+            val htmlItems = runCatching {
+                extractFromWatchHtml(fastClient, videoId, pageUrl, fallbackTitle, excludedClients)
+            }.getOrDefault(emptyList())
+            if (htmlItems.isNotEmpty()) {
+                return@withContext htmlItems
+            }
         }
 
         // Tier 3: Web extractor mirrors (Piped, Invidious, Cobalt) queried in parallel
@@ -367,7 +403,8 @@ object YouTubeExtractor {
         client: OkHttpClient,
         videoId: String,
         pageUrl: String,
-        fallbackTitle: String
+        fallbackTitle: String,
+        excludedClients: Set<String> = emptySet()
     ): List<DetectedMediaItem> {
         val watchUrl = "https://www.youtube.com/watch?v=$videoId&bpctr=9999999999&has_verified=1"
         val html = runCatching {
@@ -407,7 +444,8 @@ object YouTubeExtractor {
             pageUrl = pageUrl,
             fallbackTitle = fallbackTitle,
             userAgent = BROWSER_UA,
-            baseJsUrl = fullJsUrl
+            baseJsUrl = fullJsUrl,
+            excludedClients = excludedClients
         )
     }
 
@@ -417,7 +455,8 @@ object YouTubeExtractor {
         pageUrl: String,
         fallbackTitle: String,
         userAgent: String,
-        baseJsUrl: String?
+        baseJsUrl: String?,
+        excludedClients: Set<String> = emptySet()
     ): List<DetectedMediaItem> {
         val streamingData = playerJson.optJSONObject("streamingData") ?: return emptyList()
         val videoDetails = playerJson.optJSONObject("videoDetails")
@@ -441,30 +480,54 @@ object YouTubeExtractor {
             detailsDuration = detailsDuration,
             isMuxed = true,
             resolveCipher = resolveCipher
-        )
+        ).filter { f ->
+            val c = MediaExtractor.extractGoogleVideoClient(f.url)
+            c == null || !shouldSkipClient(c, excludedClients)
+        }
         val adaptiveFormats = parseFormatArray(
             streamingData.optJSONArray("adaptiveFormats"),
             detailsDuration = detailsDuration,
             isMuxed = false,
             resolveCipher = resolveCipher
-        )
+        ).filter { f ->
+            val c = MediaExtractor.extractGoogleVideoClient(f.url)
+            c == null || !shouldSkipClient(c, excludedClients)
+        }
 
         val muxedReachable = muxedFormats.firstOrNull()?.let {
             verifyStreamReachable(client, it.url, userAgent)
         } ?: false
-        val adaptiveVideoCandidate = adaptiveFormats.firstOrNull { !it.isAudio && it.height > 0 }
-        val adaptiveAudioCandidate = adaptiveFormats.firstOrNull { it.isAudio }
+        val adaptiveVideoCandidate = adaptiveFormats
+            .filter { !it.isAudio && it.height > 0 }
+            .maxByOrNull { it.height }
+        val adaptiveAudioCandidates = adaptiveFormats
+            .filter { it.isAudio }
+            .sortedWith(
+                compareByDescending<RawFormat> { it.mimeType.contains("mp4", ignoreCase = true) }
+                    .thenByDescending { it.bitrate }
+            )
+        val bestAacAudio = adaptiveAudioCandidates.firstOrNull { it.mimeType.contains("mp4", true) }
+        val bestWebmAudio = adaptiveAudioCandidates.firstOrNull { it.mimeType.contains("webm", true) }
         val adaptiveVideoReachable = adaptiveVideoCandidate?.let {
             verifyStreamReachable(client, it.url, userAgent)
         } ?: false
-        val adaptiveAudioReachable = adaptiveAudioCandidate?.let {
+        val aacReachable = bestAacAudio?.let {
+            verifyStreamReachable(client, it.url, userAgent)
+        } ?: false
+        val webmReachable = bestWebmAudio?.let {
             verifyStreamReachable(client, it.url, userAgent)
         } ?: false
 
         val validMuxed = if (muxedReachable) muxedFormats else emptyList()
+        val validAudioOnly = adaptiveAudioCandidates.filter {
+            (it.mimeType.contains("mp4", true) && aacReachable) ||
+                (it.mimeType.contains("webm", true) && webmReachable)
+        }
         val validAdaptive = when {
-            adaptiveVideoReachable && adaptiveAudioReachable -> adaptiveFormats
-            adaptiveAudioReachable -> adaptiveFormats.filter { it.isAudio }
+            adaptiveVideoReachable && validAudioOnly.isNotEmpty() -> {
+                adaptiveFormats.filter { !it.isAudio } + validAudioOnly
+            }
+            validAudioOnly.isNotEmpty() -> validAudioOnly
             else -> emptyList()
         }
 
@@ -1052,7 +1115,7 @@ object YouTubeExtractor {
             }
             if (!url.startsWith("http://") && !url.startsWith("https://")) continue
             val lower = url.lowercase(Locale.US)
-            if (lower.contains("ump=1") || lower.contains("sabr=1")) continue
+            if (lower.contains("ump=1") || lower.contains("sabr=1") || lower.contains("source=yt_otf")) continue
 
             val rawMime = obj.optString("mimeType")
             val mime = rawMime.substringBefore(';').trim()
@@ -1096,18 +1159,61 @@ object YouTubeExtractor {
     ): Boolean {
         return runCatching {
             val isGoogleVideo = MediaExtractor.isGoogleVideoPlaybackUrl(streamUrl)
-            val probeUrl = if (isGoogleVideo) {
-                MediaExtractor.withGoogleVideoRange(streamUrl, 0L, 16383L)
-            } else {
-                streamUrl
-            }
-            val req = Request.Builder()
-                .url(probeUrl)
-                .get()
-                .apply {
-                    MediaExtractor.applyGoogleVideoHeaders(this, streamUrl, userAgent, null, null)
+            if (!isGoogleVideo) {
+                val req = Request.Builder()
+                    .url(streamUrl)
+                    .get()
+                    .header("User-Agent", userAgent)
+                    .build()
+                return@runCatching client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) return@use false
+                    val ct = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                    if (ct.startsWith("text/") || ct.contains("html") || ct.contains("json")) return@use false
+                    val buf = ByteArray(64)
+                    (resp.body?.byteStream()?.read(buf) ?: -1) > 0
                 }
-                .build()
+            }
+
+            // For googlevideo.com, verify a real media read using plain GET (fallback to &range=0-65535),
+            // AND when clen is large also verify a mid-stream byte read so clients that reject real downloads
+            // with HTTP 403 are skipped immediately instead of failing at 0 B.
+            val cleanUrl = MediaExtractor.cleanGoogleVideoUrl(streamUrl)
+            val startOk = probeGoogleVideoByteRange(client, cleanUrl, streamUrl, userAgent, null, null) ||
+                probeGoogleVideoByteRange(client, cleanUrl, streamUrl, userAgent, 0L, 65_535L)
+            if (!startOk) return@runCatching false
+
+            val clen = MediaExtractor.extractGoogleVideoContentLength(streamUrl)
+            if (clen > 1_048_576L) {
+                val midStart = (clen / 2L).coerceAtLeast(65_536L)
+                val midEnd = minOf(midStart + 32_767L, clen - 1L)
+                val midOk = probeGoogleVideoByteRange(client, cleanUrl, streamUrl, userAgent, midStart, midEnd)
+                if (!midOk) return@runCatching false
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun probeGoogleVideoByteRange(
+        client: OkHttpClient,
+        cleanUrl: String,
+        originalUrl: String,
+        userAgent: String,
+        startByte: Long?,
+        endByte: Long?
+    ): Boolean {
+        val targetUrl = if (startByte != null && endByte != null) {
+            MediaExtractor.withGoogleVideoRange(originalUrl, startByte, endByte)
+        } else {
+            cleanUrl
+        }
+        val req = Request.Builder()
+            .url(targetUrl)
+            .get()
+            .apply {
+                MediaExtractor.applyGoogleVideoHeaders(this, originalUrl, userAgent, null, null)
+            }
+            .build()
+        return runCatching {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful && resp.code != 206) return@use false
                 val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
@@ -1115,7 +1221,7 @@ object YouTubeExtractor {
                     return@use false
                 }
                 val stream = resp.body?.byteStream() ?: return@use false
-                val buf = ByteArray(64)
+                val buf = ByteArray(1024)
                 val read = stream.read(buf)
                 read > 0
             }

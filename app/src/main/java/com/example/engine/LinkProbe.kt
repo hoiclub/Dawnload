@@ -58,64 +58,69 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
             )
         }
 
-        // googlevideo.com rejects HEAD and often returns HTTP 403 on HTTP Range headers;
-        // probe via its native &range=0-1023 query parameter and read clen from the URL.
+        // googlevideo.com rejects HEAD and varies by client between plain GET, &range= query param, and HTTP Range header.
         if (MediaExtractor.isGoogleVideoPlaybackUrl(url)) {
-            val probeUrl = MediaExtractor.withGoogleVideoRange(url, 0L, 1023L)
-            val gvResult = runCatching {
-                val req = Request.Builder()
-                    .url(probeUrl)
-                    .get()
-                    .apply {
-                        MediaExtractor.applyGoogleVideoHeaders(this, url, ua, referer, cookie)
-                    }
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        return@use ProbeResult(
-                            resolvedUrl = url,
-                            fileName = Formatters.sanitizeFileName(
-                                suggestedFileName ?: "youtube_video.mp4",
-                                suggestedMimeType
-                            ),
-                            contentLength = -1L,
+            val cleanUrl = MediaExtractor.cleanGoogleVideoUrl(url)
+            val probeAttempts = listOf(
+                { Request.Builder().url(cleanUrl).get() },
+                { Request.Builder().url(MediaExtractor.withGoogleVideoRange(url, 0L, 1023L)).get() },
+                { Request.Builder().url(cleanUrl).get().header("Range", "bytes=0-1023") }
+            )
+            var lastError = "HTTP 403: Forbidden"
+            for (buildBase in probeAttempts) {
+                val attempt = runCatching {
+                    val req = buildBase()
+                        .apply {
+                            MediaExtractor.applyGoogleVideoHeaders(this, url, ua, referer, cookie)
+                        }
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            lastError = "HTTP ${resp.code}: ${resp.message}"
+                            return@use null
+                        }
+                        val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                            ?: suggestedMimeType ?: "video/mp4"
+                        if (contentType.startsWith("text/", true) || contentType.contains("html", true)) {
+                            lastError = "HTTP 403: Invalid media response"
+                            return@use null
+                        }
+                        val headerLen = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                            ?: resp.header("Content-Length")?.toLongOrNull()
+                            ?: -1L
+                        val urlClen = MediaExtractor.extractGoogleVideoContentLength(url)
+                        val clen = if (urlClen > 0L) urlClen else headerLen
+                        val baseName = suggestedFileName?.takeIf { it.isNotBlank() } ?: "youtube_video.mp4"
+                        ProbeResult(
+                            resolvedUrl = cleanUrl,
+                            fileName = Formatters.sanitizeFileName(baseName, contentType),
+                            contentLength = clen,
                             supportsRanges = false,
-                            mimeType = suggestedMimeType ?: "video/mp4",
+                            mimeType = contentType,
                             etag = null,
-                            isSuccess = false,
-                            errorMessage = "HTTP ${resp.code}: ${resp.message}"
+                            isSuccess = true
                         )
                     }
-                    val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                        ?: suggestedMimeType ?: "video/mp4"
-                    val clen = MediaExtractor.extractGoogleVideoContentLength(url)
-                    val baseName = suggestedFileName?.takeIf { it.isNotBlank() } ?: "youtube_video.mp4"
-                    ProbeResult(
-                        resolvedUrl = url,
-                        fileName = Formatters.sanitizeFileName(baseName, contentType),
-                        contentLength = clen,
-                        supportsRanges = clen > 0L,
-                        mimeType = contentType,
-                        etag = null,
-                        isSuccess = true
-                    )
+                }.onFailure { ex ->
+                    lastError = ex.localizedMessage ?: lastError
+                }.getOrNull()
+                if (attempt != null) {
+                    return@withContext attempt
                 }
-            }.getOrElse { ex ->
-                ProbeResult(
-                    resolvedUrl = url,
-                    fileName = Formatters.sanitizeFileName(
-                        suggestedFileName ?: "youtube_video.mp4",
-                        suggestedMimeType
-                    ),
-                    contentLength = -1L,
-                    supportsRanges = false,
-                    mimeType = suggestedMimeType ?: "video/mp4",
-                    etag = null,
-                    isSuccess = false,
-                    errorMessage = ex.localizedMessage ?: "Không thể kết nối máy chủ"
-                )
             }
-            return@withContext gvResult
+            return@withContext ProbeResult(
+                resolvedUrl = cleanUrl,
+                fileName = Formatters.sanitizeFileName(
+                    suggestedFileName ?: "youtube_video.mp4",
+                    suggestedMimeType
+                ),
+                contentLength = -1L,
+                supportsRanges = false,
+                mimeType = suggestedMimeType ?: "video/mp4",
+                etag = null,
+                isSuccess = false,
+                errorMessage = lastError
+            )
         }
 
         val headAttempt = runCatching {
