@@ -1,0 +1,922 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.DownloadApplication
+import com.example.data.local.BookmarkEntity
+import com.example.data.local.BrowserHistoryEntity
+import com.example.data.local.DownloadEntity
+import com.example.data.local.DownloadWithSegments
+import com.example.data.model.DownloadStatus
+import com.example.data.model.FileCategory
+import com.example.data.preferences.UserSettings
+import com.example.engine.DetectedMediaItem
+import com.example.engine.EngineEvent
+import com.example.engine.LiveTaskTelemetry
+import com.example.engine.MediaExtractor
+import com.example.engine.MediaPlatform
+import com.example.engine.RefreshLinkOutcome
+import com.example.engine.YouTubeExtractor
+import com.example.ui.theme.AppLanguage
+import com.example.ui.theme.ThemeMode
+import com.example.ui.theme.stringsForLanguage
+import com.example.util.Formatters
+import com.example.util.UrlExtractor
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+enum class DownloadFilter(val labelVi: String) {
+    ALL("Tất cả"),
+    ACTIVE("Đang tải"),
+    COMPLETED("Hoàn tất"),
+    PAUSED("Tạm dừng")
+}
+
+enum class LinkSource(val labelVi: String) {
+    MANUAL("Nhập thủ công"),
+    INTERNAL_BROWSER("Trình duyệt tích hợp"),
+    BROWSER_SNIFFER("Nhận diện Media từ Web"),
+    EXTERNAL_BROWSER("Trình duyệt ngoài / Chia sẻ"),
+    CLIPBOARD("Bộ nhớ tạm (Clipboard)")
+}
+
+data class IncomingLinkPrompt(
+    val url: String,
+    val platform: MediaPlatform,
+    val isLikelyWebPage: Boolean
+)
+
+data class AddDownloadDraft(
+    val url: String = "",
+    val fileName: String = "",
+    val mimeType: String = "application/octet-stream",
+    val totalBytes: Long = -1L,
+    val supportsRanges: Boolean = false,
+    val threadCount: Int = 8,
+    val etag: String? = null,
+    val userAgent: String? = null,
+    val referer: String? = null,
+    val cookie: String? = null,
+    val source: LinkSource = LinkSource.MANUAL,
+    val extractAudioOnly: Boolean = false,
+    val secondaryAudioUrl: String? = null,
+    val sourcePageUrl: String? = null,
+    val isProbing: Boolean = false,
+    val probeError: String? = null
+)
+
+data class DownloadsUiState(
+    val items: List<DownloadWithSegments> = emptyList(),
+    val liveTelemetry: Map<Long, LiveTaskTelemetry> = emptyMap(),
+    val totalSpeedBytesPerSec: Long = 0L,
+    val activeCount: Int = 0,
+    val completedCount: Int = 0,
+    val selectedFilter: DownloadFilter = DownloadFilter.ALL,
+    val selectedCategory: FileCategory = FileCategory.ALL,
+    val searchQuery: String = "",
+    val settings: UserSettings = UserSettings()
+)
+
+class DownloadViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as DownloadApplication
+    private val repository = app.downloadRepository
+    private val settingsRepository = app.settingsRepository
+    private val engine = app.downloadEngine
+
+    private val selectedFilter = MutableStateFlow(DownloadFilter.ALL)
+    private val selectedCategory = MutableStateFlow(FileCategory.ALL)
+    private val searchQuery = MutableStateFlow("")
+
+    private val _addDownloadDraft = MutableStateFlow<AddDownloadDraft?>(null)
+    val addDownloadDraft: StateFlow<AddDownloadDraft?> = _addDownloadDraft.asStateFlow()
+
+    private val _incomingLinkPrompt = MutableStateFlow<IncomingLinkPrompt?>(null)
+    val incomingLinkPrompt: StateFlow<IncomingLinkPrompt?> = _incomingLinkPrompt.asStateFlow()
+
+    private val _pendingBrowserUrl = MutableStateFlow<String?>(null)
+    val pendingBrowserUrl: StateFlow<String?> = _pendingBrowserUrl.asStateFlow()
+
+    private val _selectedTaskId = MutableStateFlow<Long?>(null)
+    val selectedTaskId: StateFlow<Long?> = _selectedTaskId.asStateFlow()
+
+    private val _clipboardCandidateUrl = MutableStateFlow<String?>(null)
+    val clipboardCandidateUrl: StateFlow<String?> = _clipboardCandidateUrl.asStateFlow()
+    private var lastDismissedClipboardUrl: String? = null
+
+    private val _detectedMedia = MutableStateFlow<List<DetectedMediaItem>>(emptyList())
+    val detectedMedia: StateFlow<List<DetectedMediaItem>> = _detectedMedia.asStateFlow()
+    private val expandedHlsUrls = HashSet<String>()
+    private val expandedDashUrls = HashSet<String>()
+    private val probedMediaUrls = HashSet<String>()
+
+    private val _standaloneQualityItems = MutableStateFlow<List<DetectedMediaItem>?>(null)
+    val standaloneQualityItems: StateFlow<List<DetectedMediaItem>?> = _standaloneQualityItems.asStateFlow()
+
+    private val _isExtractingMedia = MutableStateFlow(false)
+    val isExtractingMedia: StateFlow<Boolean> = _isExtractingMedia.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _replaceLinkTargetTask = MutableStateFlow<DownloadEntity?>(null)
+    val replaceLinkTargetTask: StateFlow<DownloadEntity?> = _replaceLinkTargetTask.asStateFlow()
+
+    private val _browserRecaptureTask = MutableStateFlow<DownloadEntity?>(null)
+    val browserRecaptureTask: StateFlow<DownloadEntity?> = _browserRecaptureTask.asStateFlow()
+
+    private var probeJob: Job? = null
+    private var youtubeExtractJob: Job? = null
+    private var lastExtractedYtVideoId: String? = null
+    private val verifiedYtVideoIds = HashSet<String>()
+    private var lastStandaloneYoutubeUrl: String? = null
+    private var lastAutoExtractedDraftUrl: String? = null
+
+    val bookmarks: StateFlow<List<BookmarkEntity>> = repository.bookmarks
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val browserHistory: StateFlow<List<BrowserHistoryEntity>> = repository.browserHistory
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<UserSettings> = settingsRepository.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserSettings())
+
+    val uiState: StateFlow<DownloadsUiState> = combine(
+        repository.allDownloads,
+        engine.liveTelemetry,
+        engine.totalSpeed,
+        selectedFilter,
+        selectedCategory,
+        searchQuery,
+        settingsRepository.settingsFlow
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val allItems = values[0] as List<DownloadWithSegments>
+        @Suppress("UNCHECKED_CAST")
+        val telemetry = values[1] as Map<Long, LiveTaskTelemetry>
+        val totalSpeed = values[2] as Long
+        val filter = values[3] as DownloadFilter
+        val category = values[4] as FileCategory
+        val query = values[5] as String
+        val userSettings = values[6] as UserSettings
+
+        val activeCount = allItems.count {
+            it.task.status == DownloadStatus.DOWNLOADING ||
+                it.task.status == DownloadStatus.CONNECTING ||
+                it.task.status == DownloadStatus.QUEUED
+        }
+        val completedCount = allItems.count { it.task.status == DownloadStatus.COMPLETED }
+
+        val filtered = allItems.filter { item ->
+            val statusMatches = when (filter) {
+                DownloadFilter.ALL -> true
+                DownloadFilter.ACTIVE -> item.task.status in setOf(
+                    DownloadStatus.DOWNLOADING,
+                    DownloadStatus.CONNECTING,
+                    DownloadStatus.QUEUED
+                )
+                DownloadFilter.COMPLETED -> item.task.status == DownloadStatus.COMPLETED
+                DownloadFilter.PAUSED -> item.task.status in setOf(
+                    DownloadStatus.PAUSED,
+                    DownloadStatus.FAILED,
+                    DownloadStatus.CANCELED
+                )
+            }
+            val categoryMatches = category == FileCategory.ALL || item.task.category == category
+            val queryMatches = query.isBlank() ||
+                item.task.fileName.contains(query, ignoreCase = true) ||
+                item.task.url.contains(query, ignoreCase = true)
+            statusMatches && categoryMatches && queryMatches
+        }
+
+        DownloadsUiState(
+            items = filtered,
+            liveTelemetry = telemetry,
+            totalSpeedBytesPerSec = totalSpeed,
+            activeCount = activeCount,
+            completedCount = completedCount,
+            selectedFilter = filter,
+            selectedCategory = category,
+            searchQuery = query,
+            settings = userSettings
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DownloadsUiState())
+
+    init {
+        viewModelScope.launch {
+            engine.events.collect { event ->
+                val str = stringsForLanguage(settings.value.language)
+                when (event) {
+                    is EngineEvent.DownloadCompleted -> {
+                        _snackbarMessage.value = "${str.msgDownloadCompleted}: ${event.fileName}"
+                    }
+                    is EngineEvent.DownloadFailed -> {
+                        _snackbarMessage.value = "${str.msgDownloadFailed} ${event.fileName}: ${event.reason}"
+                    }
+                }
+            }
+        }
+    }
+
+    fun consumeSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    fun setFilter(filter: DownloadFilter) {
+        selectedFilter.value = filter
+    }
+
+    fun setCategory(category: FileCategory) {
+        selectedCategory.value = category
+    }
+
+    fun setSearchQuery(query: String) {
+        searchQuery.value = query
+    }
+
+    /**
+     * Triggered when an external browser (Chrome, Edge, TikTok, YouTube, Facebook...)
+     * shares or opens a link into the Download app. Shows a 2-option chooser:
+     * 1) Open in Download's Browser (auto-detect media & pick quality)
+     * 2) Direct multi-thread Download
+     */
+    fun onExternalLinkReceived(url: String) {
+        val platform = MediaExtractor.detectPlatform(url)
+        val isWebPage = MediaExtractor.isLikelyWebPageUrl(url)
+        _incomingLinkPrompt.value = IncomingLinkPrompt(
+            url = url,
+            platform = platform,
+            isLikelyWebPage = isWebPage
+        )
+    }
+
+    fun dismissIncomingLinkPrompt() {
+        _incomingLinkPrompt.value = null
+    }
+
+    fun chooseIncomingOpenInBrowser() {
+        val prompt = _incomingLinkPrompt.value ?: return
+        _incomingLinkPrompt.value = null
+        _pendingBrowserUrl.value = prompt.url
+    }
+
+    fun chooseIncomingDirectDownload() {
+        val prompt = _incomingLinkPrompt.value ?: return
+        _incomingLinkPrompt.value = null
+        if (YouTubeExtractor.extractVideoId(prompt.url) != null) {
+            extractAndShowStandaloneYouTube(prompt.url)
+        } else {
+            openAddDownloadSheet(
+                initialUrl = prompt.url,
+                source = LinkSource.EXTERNAL_BROWSER
+            )
+        }
+    }
+
+    fun dismissStandaloneQualitySheet() {
+        _standaloneQualityItems.value = null
+    }
+
+    fun rescanStandaloneYouTube() {
+        lastStandaloneYoutubeUrl?.let { extractAndShowStandaloneYouTube(it) }
+    }
+
+    fun extractAndShowStandaloneYouTube(youtubeUrl: String) {
+        val str = stringsForLanguage(settings.value.language)
+        lastStandaloneYoutubeUrl = youtubeUrl
+        _isExtractingMedia.value = true
+        if (_standaloneQualityItems.value == null) {
+            _standaloneQualityItems.value = emptyList()
+        }
+        youtubeExtractJob?.cancel()
+        youtubeExtractJob = viewModelScope.launch {
+            try {
+                val streams = engine.extractYouTubeStreams(youtubeUrl)
+                if (streams.isNotEmpty()) {
+                    YouTubeExtractor.extractVideoId(youtubeUrl)?.let { verifiedYtVideoIds.add(it) }
+                    _addDownloadDraft.value = null
+                    _standaloneQualityItems.value = streams
+                } else {
+                    _standaloneQualityItems.value = null
+                    _snackbarMessage.value = str.msgYoutubeExtractFailed
+                }
+            } finally {
+                _isExtractingMedia.value = false
+            }
+        }
+    }
+
+    fun onBrowserUrlChanged(pageUrl: String, pageTitle: String) {
+        val ytId = YouTubeExtractor.extractVideoId(pageUrl)
+        if (ytId != null) {
+            if (ytId != lastExtractedYtVideoId) {
+                lastExtractedYtVideoId = ytId
+                clearDetectedMedia()
+                launchYouTubePageExtraction(pageUrl, pageTitle, ytId)
+            }
+        } else {
+            if (lastExtractedYtVideoId != null) {
+                lastExtractedYtVideoId = null
+                youtubeExtractJob?.cancel()
+                _isExtractingMedia.value = false
+                clearDetectedMedia()
+            }
+        }
+    }
+
+    fun forceRescanBrowserUrl(pageUrl: String, pageTitle: String) {
+        val ytId = YouTubeExtractor.extractVideoId(pageUrl)
+        if (ytId != null) {
+            lastExtractedYtVideoId = ytId
+            verifiedYtVideoIds.remove(ytId)
+            launchYouTubePageExtraction(pageUrl, pageTitle, ytId)
+        }
+    }
+
+    private fun launchYouTubePageExtraction(pageUrl: String, pageTitle: String, ytId: String) {
+        youtubeExtractJob?.cancel()
+        _isExtractingMedia.value = true
+        youtubeExtractJob = viewModelScope.launch {
+            try {
+                val streams = engine.extractYouTubeStreams(pageUrl, pageTitle)
+                if (streams.isNotEmpty()) {
+                    verifiedYtVideoIds.add(ytId)
+                    _detectedMedia.value = emptyList()
+                    expandedHlsUrls.clear()
+                    expandedDashUrls.clear()
+                    probedMediaUrls.clear()
+                    recordDetectedMedia(streams)
+                }
+            } finally {
+                _isExtractingMedia.value = false
+            }
+        }
+    }
+
+    fun openUrlInBuiltInBrowser(url: String) {
+        _pendingBrowserUrl.value = url
+    }
+
+    fun consumePendingBrowserUrl() {
+        _pendingBrowserUrl.value = null
+    }
+
+    fun openAddDownloadSheet(
+        initialUrl: String = "",
+        source: LinkSource = LinkSource.MANUAL,
+        suggestedFileName: String? = null,
+        suggestedMimeType: String? = null,
+        suggestedLength: Long = -1L,
+        userAgent: String? = null,
+        referer: String? = null,
+        cookie: String? = null,
+        extractAudioOnly: Boolean = false,
+        secondaryAudioUrl: String? = null,
+        sourcePageUrl: String? = null
+    ) {
+        val defaultThreads = settings.value.defaultThreads
+        val sanitizedName = if (!suggestedFileName.isNullOrBlank()) {
+            Formatters.sanitizeFileName(suggestedFileName, suggestedMimeType)
+        } else if (initialUrl.isNotBlank()) {
+            Formatters.sanitizeFileName(initialUrl.substringAfterLast('/'), suggestedMimeType)
+        } else {
+            ""
+        }
+
+        _addDownloadDraft.value = AddDownloadDraft(
+            url = initialUrl,
+            fileName = sanitizedName,
+            mimeType = suggestedMimeType ?: if (extractAudioOnly) "audio/mp4" else "application/octet-stream",
+            totalBytes = suggestedLength,
+            supportsRanges = false,
+            threadCount = defaultThreads,
+            userAgent = userAgent,
+            referer = referer,
+            cookie = cookie,
+            source = source,
+            extractAudioOnly = extractAudioOnly,
+            secondaryAudioUrl = secondaryAudioUrl,
+            sourcePageUrl = sourcePageUrl,
+            isProbing = UrlExtractor.isValidHttpUrl(initialUrl)
+        )
+        if (UrlExtractor.isValidHttpUrl(initialUrl)) {
+            if (YouTubeExtractor.extractVideoId(initialUrl) != null) {
+                extractAndShowStandaloneYouTube(initialUrl)
+            } else {
+                probeDraftUrl(initialUrl, userAgent, referer, cookie, suggestedFileName, suggestedMimeType)
+            }
+        }
+    }
+
+    fun updateDraftUrl(url: String) {
+        _addDownloadDraft.update { current ->
+            current?.copy(url = url, probeError = null)
+        }
+        val trimmed = url.trim()
+        if (UrlExtractor.isValidHttpUrl(trimmed) &&
+            YouTubeExtractor.extractVideoId(trimmed) != null &&
+            trimmed != lastAutoExtractedDraftUrl
+        ) {
+            lastAutoExtractedDraftUrl = trimmed
+            extractAndShowStandaloneYouTube(trimmed)
+        }
+    }
+
+    fun updateDraftFileName(fileName: String) {
+        _addDownloadDraft.update { current ->
+            current?.copy(fileName = fileName)
+        }
+    }
+
+    fun updateDraftThreadCount(threads: Int) {
+        _addDownloadDraft.update { current ->
+            current?.copy(threadCount = threads.coerceIn(1, 16))
+        }
+    }
+
+    fun triggerDraftProbe() {
+        val draft = _addDownloadDraft.value ?: return
+        val str = stringsForLanguage(settings.value.language)
+        if (!UrlExtractor.isValidHttpUrl(draft.url)) {
+            _addDownloadDraft.update {
+                it?.copy(probeError = str.msgEnterValidHttpUrl)
+            }
+            return
+        }
+        val trimmed = draft.url.trim()
+        if (YouTubeExtractor.extractVideoId(trimmed) != null) {
+            extractAndShowStandaloneYouTube(trimmed)
+            return
+        }
+        probeDraftUrl(trimmed, draft.userAgent, draft.referer, draft.cookie, null, null)
+    }
+
+    private fun probeDraftUrl(
+        url: String,
+        userAgent: String?,
+        referer: String?,
+        cookie: String?,
+        suggestedFileName: String?,
+        suggestedMimeType: String?
+    ) {
+        probeJob?.cancel()
+        _addDownloadDraft.update { it?.copy(isProbing = true, probeError = null) }
+        probeJob = viewModelScope.launch {
+            val result = engine.probeUrl(url, userAgent, referer, cookie, suggestedFileName, suggestedMimeType)
+            _addDownloadDraft.update { current ->
+                if (current == null) return@update null
+                current.copy(
+                    url = if (result.isSuccess) result.resolvedUrl else current.url,
+                    fileName = if (current.extractAudioOnly) current.fileName else if (result.fileName.isNotBlank()) result.fileName else current.fileName,
+                    mimeType = if (current.extractAudioOnly) current.mimeType else result.mimeType,
+                    totalBytes = if (current.extractAudioOnly) current.totalBytes else if (result.contentLength > 0) result.contentLength else current.totalBytes,
+                    supportsRanges = result.supportsRanges,
+                    etag = result.etag,
+                    isProbing = false,
+                    probeError = if (result.isSuccess) null else result.errorMessage
+                )
+            }
+        }
+    }
+
+    fun dismissAddDownloadSheet() {
+        probeJob?.cancel()
+        _addDownloadDraft.value = null
+    }
+
+    fun confirmStartDownload() {
+        val draft = _addDownloadDraft.value ?: return
+        val str = stringsForLanguage(settings.value.language)
+        val cleanUrl = draft.url.trim()
+        if (!UrlExtractor.isValidHttpUrl(cleanUrl)) {
+            _addDownloadDraft.update {
+                it?.copy(probeError = str.msgInvalidUrl)
+            }
+            return
+        }
+        if (YouTubeExtractor.extractVideoId(cleanUrl) != null) {
+            extractAndShowStandaloneYouTube(cleanUrl)
+            return
+        }
+        val finalName = Formatters.sanitizeFileName(
+            draft.fileName.ifBlank { cleanUrl.substringAfterLast('/') },
+            draft.mimeType
+        )
+        engine.enqueueAndStart(
+            url = cleanUrl,
+            fileName = finalName,
+            mimeType = draft.mimeType,
+            totalBytes = draft.totalBytes,
+            supportsRanges = draft.supportsRanges,
+            threadCount = draft.threadCount,
+            etag = draft.etag,
+            userAgent = draft.userAgent,
+            referer = draft.referer,
+            cookie = draft.cookie,
+            extractAudioOnly = draft.extractAudioOnly,
+            secondaryAudioUrl = draft.secondaryAudioUrl,
+            sourcePageUrl = draft.sourcePageUrl
+        )
+        _addDownloadDraft.value = null
+        _clipboardCandidateUrl.value = null
+        _snackbarMessage.value = "${str.msgDownloadAdded} \"$finalName\" (${draft.threadCount} ${str.threadsWord})"
+    }
+
+    fun quickStartMediaDownload(item: DetectedMediaItem) {
+        val str = stringsForLanguage(settings.value.language)
+        val defaultThreads = settings.value.defaultThreads
+        val finalName = item.suggestedFileName
+        engine.enqueueAndStart(
+            url = item.url,
+            fileName = finalName,
+            mimeType = item.mimeType,
+            totalBytes = if (item.extractAudioFromVideo || !item.companionAudioUrl.isNullOrBlank()) -1L else item.contentLength,
+            supportsRanges = true,
+            threadCount = defaultThreads,
+            userAgent = item.userAgent,
+            referer = item.referer,
+            cookie = item.cookie,
+            extractAudioOnly = item.extractAudioFromVideo,
+            secondaryAudioUrl = item.companionAudioUrl,
+            sourcePageUrl = item.sourcePageUrl
+        )
+        _snackbarMessage.value = "${str.msgDownloadAdded} \"$finalName\" (${item.qualityLabel} • $defaultThreads ${str.threadsWord})"
+    }
+
+    fun openAddSheetForMedia(item: DetectedMediaItem) {
+        openAddDownloadSheet(
+            initialUrl = item.url,
+            source = LinkSource.BROWSER_SNIFFER,
+            suggestedFileName = item.suggestedFileName,
+            suggestedMimeType = item.mimeType,
+            suggestedLength = if (item.extractAudioFromVideo || !item.companionAudioUrl.isNullOrBlank()) -1L else item.contentLength,
+            userAgent = item.userAgent,
+            referer = item.referer,
+            cookie = item.cookie,
+            extractAudioOnly = item.extractAudioFromVideo,
+            secondaryAudioUrl = item.companionAudioUrl,
+            sourcePageUrl = item.sourcePageUrl
+        )
+    }
+
+    fun onClipboardTextChecked(rawText: String?) {
+        if (!settings.value.autoCatchClipboard) return
+        val extracted = UrlExtractor.extractFirstHttpUrl(rawText) ?: return
+        if (extracted == lastDismissedClipboardUrl) return
+        if (uiState.value.items.any { it.task.url == extracted }) return
+        _clipboardCandidateUrl.value = extracted
+    }
+
+    fun acceptClipboardCandidate() {
+        val url = _clipboardCandidateUrl.value ?: return
+        lastDismissedClipboardUrl = url
+        _clipboardCandidateUrl.value = null
+        onExternalLinkReceived(url)
+    }
+
+    fun dismissClipboardCandidate() {
+        lastDismissedClipboardUrl = _clipboardCandidateUrl.value
+        _clipboardCandidateUrl.value = null
+    }
+
+    fun recordSniffedNetworkMedia(item: DetectedMediaItem, pageUrl: String) {
+        val ytId = YouTubeExtractor.extractVideoId(pageUrl) ?: lastExtractedYtVideoId
+        if (ytId != null && ytId in verifiedYtVideoIds && item.platform == MediaPlatform.YOUTUBE) {
+            return
+        }
+        recordDetectedMedia(listOf(item))
+    }
+
+    fun recordDetectedMedia(items: List<DetectedMediaItem>) {
+        if (!settings.value.autoSniffBrowserMedia || items.isEmpty()) return
+        val activeYt = lastExtractedYtVideoId
+        val filteredIncoming = if (activeYt != null && activeYt in verifiedYtVideoIds) {
+            items.filter { it.isVerifiedStream || it.platform != MediaPlatform.YOUTUBE || it.isHls }
+        } else {
+            items
+        }
+        if (filteredIncoming.isEmpty()) return
+        val str = stringsForLanguage(settings.value.language)
+        _detectedMedia.update { current ->
+            val merged = LinkedHashMap<String, DetectedMediaItem>()
+            for (existing in current) {
+                if (!existing.extractAudioFromVideo) {
+                    merged[existing.uniqueKey] = existing
+                }
+            }
+            for (item in filteredIncoming) {
+                if (item.extractAudioFromVideo) continue
+                val prev = merged[item.uniqueKey]
+                val bestDuration = maxOf(item.durationSeconds, prev?.durationSeconds ?: -1L)
+                val bestSize = when {
+                    item.contentLength > 0 && !item.isEstimatedSize -> item.contentLength
+                    prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> prev.contentLength
+                    item.contentLength > 0 -> item.contentLength
+                    else -> prev?.contentLength ?: -1L
+                }
+                val bestEst = when {
+                    item.contentLength > 0 && !item.isEstimatedSize -> false
+                    prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> false
+                    item.contentLength > 0 -> item.isEstimatedSize
+                    else -> prev?.isEstimatedSize ?: false
+                }
+                val mergedItem = if (prev == null) {
+                    item
+                } else {
+                    val primary = if (item.resolutionHeight > prev.resolutionHeight) item else prev
+                    primary.copy(
+                        durationSeconds = bestDuration,
+                        contentLength = bestSize,
+                        isEstimatedSize = bestEst,
+                        bitrateBps = maxOf(item.bitrateBps, prev.bitrateBps),
+                        companionAudioUrl = primary.companionAudioUrl ?: prev.companionAudioUrl,
+                        companionAudioMime = primary.companionAudioMime ?: prev.companionAudioMime,
+                        companionAudioSize = maxOf(primary.companionAudioSize, prev.companionAudioSize),
+                        companionAudioUserAgent = primary.companionAudioUserAgent ?: prev.companionAudioUserAgent
+                    )
+                }
+                merged[mergedItem.uniqueKey] = mergedItem
+            }
+
+            // Propagate any known duration on this page across all streams missing duration
+            val knownDuration = merged.values
+                .map { it.durationSeconds }
+                .firstOrNull { it > 0L } ?: -1L
+
+            // If fallback YouTube adaptive video streams lack companionAudioUrl, attach native audio stream if detected
+            val fallbackAacAudio = merged.values.firstOrNull {
+                it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
+                    it.mimeType.contains("mp4", true)
+            }
+            val fallbackWebmAudio = merged.values.firstOrNull {
+                it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
+                    it.mimeType.contains("webm", true)
+            }
+
+            val enrichedList = merged.values.map { item ->
+                val dur = if (item.durationSeconds > 0L) item.durationSeconds else knownDuration
+                val estSize = if (item.contentLength <= 0L && item.bitrateBps > 0L && dur > 0L) {
+                    (item.bitrateBps * dur) / 8L
+                } else {
+                    item.contentLength
+                }
+                val estFlag = item.isEstimatedSize || (item.contentLength <= 0L && estSize > 0L)
+                val needsAudioPair = item.platform == MediaPlatform.YOUTUBE &&
+                    !item.isAudioOnly && !item.isHls &&
+                    item.companionAudioUrl.isNullOrBlank() &&
+                    item.qualityLabel.contains("Video", true)
+                val pairedAudio = if (needsAudioPair) {
+                    if (item.mimeType.contains("webm", true)) fallbackWebmAudio else fallbackAacAudio
+                } else null
+
+                item.copy(
+                    durationSeconds = dur,
+                    contentLength = estSize,
+                    isEstimatedSize = estFlag,
+                    companionAudioUrl = item.companionAudioUrl ?: pairedAudio?.url,
+                    companionAudioMime = item.companionAudioMime ?: pairedAudio?.mimeType,
+                    companionAudioSize = if (item.companionAudioSize > 0L) item.companionAudioSize else (pairedAudio?.contentLength ?: -1L),
+                    companionAudioUserAgent = item.companionAudioUserAgent ?: pairedAudio?.userAgent
+                )
+            }.toMutableList()
+
+            // Always ensure an "Audio Only" option is available when video streams are detected
+            val synthesizedAudio = MediaExtractor.synthesizeAudioOption(enrichedList, str.audioOnlyLabel)
+            if (synthesizedAudio != null) {
+                enrichedList.add(synthesizedAudio)
+            }
+
+            enrichedList
+                .sortedWith(
+                    compareBy<DetectedMediaItem> { it.isAudioOnly }
+                        .thenByDescending { it.resolutionHeight }
+                        .thenByDescending { it.contentLength }
+                        .thenByDescending { it.detectedAt }
+                )
+                .take(40)
+        }
+
+        // Expand HLS Master Playlists asynchronously into multi-quality variants
+        filteredIncoming.filter { it.isHls }.forEach { hls ->
+            if (expandedHlsUrls.add(hls.url)) {
+                viewModelScope.launch {
+                    val variants = engine.expandHlsVariants(hls)
+                    if (variants.isNotEmpty()) {
+                        recordDetectedMedia(variants)
+                    }
+                }
+            }
+        }
+
+        // Expand MPEG-DASH (.mpd) manifests asynchronously into multi-quality video + audio variants
+        filteredIncoming.filter { it.isDash }.forEach { dash ->
+            if (expandedDashUrls.add(dash.url)) {
+                viewModelScope.launch {
+                    val variants = engine.expandDashVariants(dash)
+                    if (variants.isNotEmpty()) {
+                        recordDetectedMedia(variants)
+                    }
+                }
+            }
+        }
+
+        // Probe real file size / HLS duration / hidden HLS or DASH Content-Type asynchronously
+        filteredIncoming.filter {
+            !it.extractAudioFromVideo && (it.contentLength <= 0L || (it.isHls && it.durationSeconds <= 0L))
+        }.take(12).forEach { candidate ->
+            if (probedMediaUrls.add(candidate.url)) {
+                viewModelScope.launch {
+                    val probed = engine.probeMediaMetadata(candidate)
+                    val discoveredStreamType = (probed.isHls && !candidate.isHls) || (probed.isDash && !candidate.isDash)
+                    if (discoveredStreamType ||
+                        probed.contentLength != candidate.contentLength ||
+                        probed.durationSeconds != candidate.durationSeconds
+                    ) {
+                        recordDetectedMedia(listOf(probed))
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearDetectedMedia() {
+        _detectedMedia.value = emptyList()
+        expandedHlsUrls.clear()
+        expandedDashUrls.clear()
+        probedMediaUrls.clear()
+    }
+
+    fun selectTaskDetail(taskId: Long?) {
+        _selectedTaskId.value = taskId
+    }
+
+    fun pauseTask(taskId: Long) = engine.pause(taskId)
+    fun resumeTask(taskId: Long) = engine.startOrResume(taskId)
+    fun pauseAll() = engine.pauseAll()
+    fun resumeAll() = engine.resumeAll()
+    fun deleteTask(task: DownloadEntity, deleteFile: Boolean) {
+        if (_selectedTaskId.value == task.id) _selectedTaskId.value = null
+        engine.deleteTask(task, deleteFile)
+    }
+
+    fun clearCompleted() {
+        viewModelScope.launch { repository.clearCompleted() }
+    }
+
+    fun addBookmark(title: String, url: String) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            repository.addBookmark(title.ifBlank { url }, url)
+            _snackbarMessage.value = str.msgBookmarkSaved
+        }
+    }
+
+    fun deleteBookmark(id: Long) {
+        viewModelScope.launch { repository.deleteBookmark(id) }
+    }
+
+    fun recordBrowserHistory(url: String, title: String) {
+        viewModelScope.launch {
+            repository.recordBrowserVisit(url = url, title = title)
+        }
+    }
+
+    fun deleteHistoryEntry(id: Long) {
+        viewModelScope.launch { repository.deleteHistoryEntry(id) }
+    }
+
+    fun clearBrowserHistory() {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            repository.clearBrowserHistory()
+            _snackbarMessage.value = str.historyClearedMsg
+        }
+    }
+
+    fun openReplaceLinkDialog(task: DownloadEntity) {
+        _replaceLinkTargetTask.value = task
+    }
+
+    fun dismissReplaceLinkDialog() {
+        _replaceLinkTargetTask.value = null
+    }
+
+    fun refreshTaskLink(taskId: Long) {
+        val str = stringsForLanguage(settings.value.language)
+        _snackbarMessage.value = str.msgRefreshingLink
+        viewModelScope.launch {
+            when (val outcome = engine.refreshTaskLink(taskId)) {
+                is RefreshLinkOutcome.RefreshedAndResumed -> {
+                    _snackbarMessage.value = str.msgLinkRefreshedResumed
+                }
+                is RefreshLinkOutcome.NeedsReplace -> {
+                    val task = repository.getDownload(taskId)?.task
+                    if (task != null) {
+                        _replaceLinkTargetTask.value = task
+                    }
+                    _snackbarMessage.value = str.msgLinkRefreshNeedManual
+                }
+            }
+        }
+    }
+
+    fun confirmReplaceLink(taskId: Long, newUrl: String, keepProgress: Boolean) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            val result = engine.replaceTaskLink(
+                taskId = taskId,
+                newUrl = newUrl,
+                keepProgressIfCompatible = keepProgress
+            )
+            if (result.isSuccess) {
+                _replaceLinkTargetTask.value = null
+                _snackbarMessage.value = str.msgLinkReplacedResumed
+            } else {
+                _snackbarMessage.value = result.exceptionOrNull()?.localizedMessage ?: str.msgLinkReplaceFailed
+            }
+        }
+    }
+
+    fun startBrowserRecaptureForTask(task: DownloadEntity) {
+        val targetUrl = task.sourcePageUrl?.takeIf { it.isNotBlank() }
+            ?: task.referer?.takeIf { it.isNotBlank() }
+            ?: return
+        _replaceLinkTargetTask.value = null
+        _selectedTaskId.value = null
+        _browserRecaptureTask.value = task
+        _pendingBrowserUrl.value = targetUrl
+    }
+
+    fun cancelBrowserRecapture() {
+        _browserRecaptureTask.value = null
+    }
+
+    fun completeBrowserRecaptureWithMedia(item: DetectedMediaItem) {
+        val targetTask = _browserRecaptureTask.value ?: return
+        val str = stringsForLanguage(settings.value.language)
+        _browserRecaptureTask.value = null
+        viewModelScope.launch {
+            val result = engine.replaceTaskLink(
+                taskId = targetTask.id,
+                newUrl = item.url,
+                keepProgressIfCompatible = true,
+                userAgent = item.userAgent,
+                referer = item.referer,
+                cookie = item.cookie,
+                secondaryAudioUrl = item.companionAudioUrl,
+                extractAudioOnly = item.extractAudioFromVideo,
+                mimeType = item.mimeType,
+                sourcePageUrl = item.sourcePageUrl
+            )
+            _snackbarMessage.value = if (result.isSuccess) {
+                str.msgLinkReplacedResumed
+            } else {
+                result.exceptionOrNull()?.localizedMessage ?: str.msgLinkReplaceFailed
+            }
+        }
+    }
+
+    fun setDefaultThreads(threads: Int) {
+        viewModelScope.launch { settingsRepository.setDefaultThreads(threads) }
+    }
+
+    fun setMaxConcurrentDownloads(count: Int) {
+        viewModelScope.launch { settingsRepository.setMaxConcurrentDownloads(count) }
+    }
+
+    fun setAutoCatchClipboard(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoCatchClipboard(enabled) }
+    }
+
+    fun setAutoSniffBrowserMedia(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoSniffBrowserMedia(enabled) }
+    }
+
+    fun setAdBlockEnabled(enabled: Boolean) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            settingsRepository.setAdBlockEnabled(enabled)
+            _snackbarMessage.value = if (enabled) str.adBlockEnabledMsg else str.adBlockDisabledMsg
+        }
+    }
+
+    fun setWifiOnly(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setWifiOnly(enabled) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsRepository.setThemeMode(mode) }
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        viewModelScope.launch { settingsRepository.setLanguage(language) }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Download",
+  "description": "Trình quản lý tải xuống đa luồng tốc độ cao với tính năng tự động bắt link từ trình duyệt.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,44 @@
+<resources>
+    <string name="app_name">Download</string>
+
+    <!-- Navigation -->
+    <string name="nav_downloads">Tải xuống</string>
+    <string name="nav_browser">Trình duyệt</string>
+    <string name="nav_settings">Cài đặt</string>
+
+    <!-- Notification Channels -->
+    <string name="channel_progress_name">Tiến trình tải xuống</string>
+    <string name="channel_progress_desc">Hiển thị tốc độ và tiến trình tải đa luồng</string>
+    <string name="channel_complete_name">Tải xuống hoàn tất</string>
+    <string name="channel_complete_desc">Thông báo khi tệp đã tải xong hoặc gặp lỗi</string>
+
+    <!-- Actions & Common -->
+    <string name="action_add_download">Thêm link tải</string>
+    <string name="action_pause">Tạm dừng</string>
+    <string name="action_resume">Tiếp tục</string>
+    <string name="action_retry">Thử lại</string>
+    <string name="action_delete">Xóa</string>
+    <string name="action_open">Mở tệp</string>
+    <string name="action_share">Chia sẻ</string>
+    <string name="action_cancel">Hủy</string>
+    <string name="action_paste">Dán link</string>
+    <string name="action_download_now">Tải ngay</string>
+    <string name="action_pause_all">Tạm dừng tất cả</string>
+    <string name="action_resume_all">Tiếp tục tất cả</string>
+    <string name="action_open_browser">Mở trình duyệt bắt link</string>
+
+    <!-- Statuses -->
+    <string name="status_queued">Đang chờ</string>
+    <string name="status_connecting">Đang kết nối...</string>
+    <string name="status_downloading">Đang tải</string>
+    <string name="status_paused">Đã tạm dừng</string>
+    <string name="status_completed">Hoàn tất</string>
+    <string name="status_failed">Thất bại</string>
+    <string name="status_canceled">Đã hủy</string>
+
+    <!-- Empty & Info -->
+    <string name="empty_downloads_title">Chưa có tệp tải xuống nào</string>
+    <string name="empty_downloads_subtitle">Dán link trực tiếp hoặc duyệt web trong tab Trình duyệt để tự động bắt link tải đa luồng tốc độ cao.</string>
+    <string name="clipboard_detected_title">Phát hiện link trong bộ nhớ tạm</string>
+    <string name="browser_url_hint">Nhập URL hoặc tìm kiếm Google...</string>
+</resources>

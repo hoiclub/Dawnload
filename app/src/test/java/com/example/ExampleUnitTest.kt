@@ -1,0 +1,335 @@
+package com.example
+
+import com.example.data.model.FileCategory
+import com.example.engine.MediaExtractor
+import com.example.engine.MediaPlatform
+import com.example.util.Formatters
+import com.example.util.UrlExtractor
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ExampleUnitTest {
+
+    @Test
+    fun `content disposition filename parsing`() {
+        val header = """attachment; filename*=UTF-8''ubuntu-24.04%20desktop.iso"""
+        assertEquals("ubuntu-24.04 desktop.iso", Formatters.parseContentDispositionFileName(header))
+    }
+
+    @Test
+    fun `byte and speed formatting`() {
+        assertEquals("1.00 MB", Formatters.formatBytes(1024L * 1024L))
+        assertEquals("5.00 MB/s", Formatters.formatSpeed(5L * 1024L * 1024L))
+        assertEquals("01:05", Formatters.formatEta(65L * 1024L, 1024L))
+    }
+
+    @Test
+    fun `downloadable url detection`() {
+        assertTrue(UrlExtractor.looksLikeDownloadableUrl("https://files.test/video.mp4?token=abc"))
+        assertTrue(UrlExtractor.looksLikeDownloadableUrl("https://files.test/release.apk"))
+        assertFalse(UrlExtractor.looksLikeDownloadableUrl("https://news.ycombinator.com/"))
+    }
+
+    @Test
+    fun `file category detection`() {
+        assertEquals(FileCategory.APK, FileCategory.fromFileNameAndMime("app.apk", null))
+        assertEquals(FileCategory.ARCHIVE, FileCategory.fromFileNameAndMime("bundle.tar.gz", null))
+        assertEquals(FileCategory.VIDEO, FileCategory.fromFileNameAndMime("clip.mp4", "video/mp4"))
+    }
+
+    @Test
+    fun `media extractor webpage vs direct file heuristic`() {
+        assertTrue(MediaExtractor.isLikelyWebPageUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertTrue(MediaExtractor.isLikelyWebPageUrl("https://www.tiktok.com/@user/video/12345"))
+        assertTrue(MediaExtractor.isLikelyWebPageUrl("https://m.facebook.com/reel/987654"))
+        assertFalse(MediaExtractor.isLikelyWebPageUrl("https://cdn.example.com/archive.zip"))
+    }
+
+    @Test
+    fun `media extractor classifies hls and social video streams`() {
+        val hls = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://cdn.example.com/video/master.m3u8?token=123",
+            pageUrl = "https://www.tiktok.com/@demo/video/1",
+            pageTitle = "Demo Clip",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(hls)
+        assertTrue(hls!!.isHls)
+        assertEquals(MediaPlatform.TIKTOK, hls.platform)
+    }
+
+    @Test
+    fun `duration formatting and hls duration parsing`() {
+        assertEquals("01:05", Formatters.formatDuration(65L))
+        assertEquals("1:01:05", Formatters.formatDuration(3665L))
+        assertEquals("--:--", Formatters.formatDuration(-1L))
+
+        val playlist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:10.0,
+            seg1.ts
+            #EXTINF:12.5,
+            seg2.ts
+            #EXTINF:7.5,
+            seg3.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        assertEquals(30L, MediaExtractor.parseHlsDurationSeconds(playlist))
+    }
+
+    @Test
+    fun `youtube intercepted url parses clen and dur and audio synthesis works`() {
+        val ytVideo = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=22&clen=52428800&dur=200.4&mime=video%2Fmp4",
+            pageUrl = "https://m.youtube.com/watch?v=abc",
+            pageTitle = "Sample Video",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(ytVideo)
+        assertEquals(52428800L, ytVideo!!.contentLength)
+        assertEquals(200L, ytVideo.durationSeconds)
+        assertFalse(ytVideo.isAudioOnly)
+
+        val synthesized = MediaExtractor.synthesizeAudioOption(listOf(ytVideo), "Chỉ âm thanh")
+        assertNotNull(synthesized)
+        assertTrue(synthesized!!.isAudioOnly)
+        assertTrue(synthesized.extractAudioFromVideo)
+        assertEquals("M4A", synthesized.format)
+        assertEquals(200L, synthesized.durationSeconds)
+        assertTrue(synthesized.contentLength > 0L)
+        assertTrue(synthesized.isEstimatedSize)
+    }
+
+    @Test
+    fun `youtube video id parsing and ump sabr filtering`() {
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId("https://m.youtube.com/watch?v=dQw4w9WgXcQ&t=10"))
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId("https://youtu.be/dQw4w9WgXcQ?si=xyz"))
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId("https://www.youtube.com/live/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        // UMP and SABR chunks must always be rejected
+        val ump = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=137&ump=1&srfvp=1&clen=5000000",
+            pageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            pageTitle = "Test",
+            userAgent = null,
+            cookie = null
+        )
+        assertEquals(null, ump)
+
+        val sabr = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=137&sabr=1&clen=5000000",
+            pageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            pageTitle = "Test",
+            userAgent = null,
+            cookie = null
+        )
+        assertEquals(null, sabr)
+
+        // Clean non-UMP googlevideo fallback must be retained and strip playback range params
+        val cleanFallback = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://rr1---sn.googlevideo.com/videoplayback?itag=22&clen=52428800&dur=200.0&range=0-65535&mime=video%2Fmp4",
+            pageUrl = "https://m.youtube.com/watch?v=dQw4w9WgXcQ",
+            pageTitle = "Test",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(cleanFallback)
+        assertFalse(cleanFallback!!.url.contains("range="))
+        assertEquals(52428800L, cleanFallback.contentLength)
+        assertEquals(200L, cleanFallback.durationSeconds)
+    }
+
+    @Test
+    fun `youtube share text and platform detection`() {
+        val shareText = "Xem video này nhé: https://youtu.be/dQw4w9WgXcQ?si=abc123!"
+        val extracted = UrlExtractor.extractFirstHttpUrl(shareText)
+        assertEquals("https://youtu.be/dQw4w9WgXcQ?si=abc123!", extracted)
+        assertEquals("dQw4w9WgXcQ", com.example.engine.YouTubeExtractor.extractVideoId(extracted!!))
+        assertEquals(MediaPlatform.YOUTUBE, MediaExtractor.detectPlatform(extracted))
+        assertEquals(MediaPlatform.YOUTUBE, MediaExtractor.detectPlatform("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals(MediaPlatform.YOUTUBE, MediaExtractor.detectPlatform("https://rr1---sn.googlevideo.com/videoplayback?itag=22"))
+    }
+
+    @Test
+    fun `googlevideo url helpers rewrite range and extract clen`() {
+        val rawUrl = "https://rr2---sn-42u.googlevideo.com/videoplayback?expire=1700000000&itag=137&clen=12345678&range=0-999&rn=4&rbuf=1200&c=ANDROID_VR"
+        assertTrue(MediaExtractor.isGoogleVideoPlaybackUrl(rawUrl))
+        assertFalse(MediaExtractor.isGoogleVideoPlaybackUrl("https://cdn.example.com/movie.mp4"))
+        assertEquals(12345678L, MediaExtractor.extractGoogleVideoContentLength(rawUrl))
+        assertEquals(-1L, MediaExtractor.extractGoogleVideoContentLength("https://rr2---sn-42u.googlevideo.com/videoplayback?itag=18"))
+
+        val ranged = MediaExtractor.withGoogleVideoRange(rawUrl, 1024L, 2047L)
+        assertTrue(ranged.contains("range=1024-2047"))
+        assertFalse(ranged.contains("range=0-999"))
+        assertFalse(ranged.contains("rn=4"))
+        assertFalse(ranged.contains("rbuf=1200"))
+        assertTrue(ranged.contains("c=ANDROID_VR"))
+        assertTrue(ranged.contains("clen=12345678"))
+    }
+
+    @Test
+    fun `adblocker blocks ad networks without blocking video playback streams`() {
+        val page = "https://m.youtube.com/watch?v=dQw4w9WgXcQ"
+        assertTrue(com.example.engine.AdBlocker.isAdRequest("https://googleads.g.doubleclick.net/pagead/id", page))
+        assertTrue(com.example.engine.AdBlocker.isAdRequest("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", page))
+        assertTrue(com.example.engine.AdBlocker.isAdRequest("https://cdn.popads.net/pop.js", "https://example.com"))
+        assertTrue(com.example.engine.AdBlocker.isAdRequest("https://m.youtube.com/api/stats/ads?v=1", page))
+        assertTrue(com.example.engine.AdBlocker.isAdRequest("https://ads.somenetwork.com/banner.js", "https://news.site.org"))
+
+        // Critical video/media endpoints must never be blocked
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://rr1---sn.googlevideo.com/videoplayback?itag=22", page))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://m.youtube.com/youtubei/v1/player?key=abc", page))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://v16-webapp.tiktokcdn.com/video/tos/clip.mp4", "https://www.tiktok.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4", "https://m.facebook.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://vod-progressive.akamaized.net/exp=1/clip.mp4", "https://vimeo.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://skyfire.vimeocdn.com/playlist.m3u8", "https://vimeo.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://video.twimg.com/ext_tw_video/123/pu/vid/1280x720/clip.mp4", "https://x.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://v.redd.it/abc123/DASH_720.mp4", "https://www.reddit.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://proxy.dmcdn.net/video/master.m3u8", "https://www.dailymotion.com"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://vz-123.b-cdn.net/playlist.m3u8", "https://example.org"))
+        assertFalse(com.example.engine.AdBlocker.isAdRequest("https://customer-abc.cloudflarestream.com/id/manifest/video.m3u8", "https://example.org"))
+    }
+
+    @Test
+    fun `modern stream classification handles dash extensionless hls social cdns and rejects segments`() {
+        // MPEG-DASH manifest
+        val dash = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://v.redd.it/xyz99/DASHPlaylist.mpd?a=1",
+            pageUrl = "https://www.reddit.com/r/videos/comments/xyz99/",
+            pageTitle = "Reddit Video",
+            userAgent = "Mozilla/5.0",
+            cookie = null
+        )
+        assertNotNull(dash)
+        assertTrue(dash!!.isDash)
+        assertEquals(MediaPlatform.REDDIT, dash.platform)
+
+        // Extensionless HLS route with query param
+        val extlessHls = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://stream.example.com/api/video/123?format=m3u8&token=abc",
+            pageUrl = "https://example.com/watch/123",
+            pageTitle = "Watch",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(extlessHls)
+        assertTrue(extlessHls!!.isHls)
+
+        // Social CDNs (X/Twitter, Vimeo, Reddit)
+        val tw = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://video.twimg.com/ext_tw_video/1/pu/vid/1280x720/out.mp4?tag=12",
+            pageUrl = "https://x.com/user/status/1",
+            pageTitle = "Tweet Video",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(tw)
+        assertEquals(MediaPlatform.TWITTER, tw!!.platform)
+        assertEquals(720, tw.resolutionHeight)
+
+        val vimeo = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://vod-progressive.akamaized.net/exp=1/1080p.mp4",
+            pageUrl = "https://vimeo.com/123456",
+            pageTitle = "Vimeo Clip",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(vimeo)
+        assertEquals(MediaPlatform.VIMEO, vimeo!!.platform)
+
+        // Facebook/Instagram bytestart & byteend params stripped
+        val fb = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://video.xx.fbcdn.net/v/t42.1790-2/clip.mp4?oh=abc&bytestart=0&byteend=65535",
+            pageUrl = "https://m.facebook.com/watch/?v=123",
+            pageTitle = "FB Video",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(fb)
+        assertFalse(fb!!.url.contains("bytestart="))
+        assertFalse(fb.url.contains("byteend="))
+
+        // Reject segments & init chunks
+        assertEquals(
+            null,
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.com/hls/seg_001.ts",
+                pageUrl = "https://example.com",
+                pageTitle = "T",
+                userAgent = null,
+                cookie = null
+            )
+        )
+        assertEquals(
+            null,
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.com/dash/chunk_01.m4s",
+                pageUrl = "https://example.com",
+                pageTitle = "T",
+                userAgent = null,
+                cookie = null
+            )
+        )
+        assertEquals(
+            null,
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://v.redd.it/xyz/init.mp4",
+                pageUrl = "https://www.reddit.com",
+                pageTitle = "T",
+                userAgent = null,
+                cookie = null
+            )
+        )
+    }
+
+    @Test
+    fun `dash mpd parser extracts video resolutions and companion audio`() {
+        assertEquals(125L, MediaExtractor.parseIsoDurationSeconds("PT2M5.4S"))
+        assertEquals(3661L, MediaExtractor.parseIsoDurationSeconds("PT1H1M1S"))
+
+        val mpdXml = """
+            <MPD mediaPresentationDuration="PT1M30S">
+              <Period>
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <Representation id="1" height="1080" bandwidth="4000000">
+                    <BaseURL>DASH_1080.mp4</BaseURL>
+                  </Representation>
+                  <Representation id="2" height="720" bandwidth="2000000">
+                    <BaseURL>DASH_720.mp4</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4">
+                  <Representation id="3" bandwidth="128000">
+                    <BaseURL>DASH_audio.mp4</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+
+        val base = java.net.URL("https://v.redd.it/abc/DASHPlaylist.mpd")
+        val parent = com.example.engine.DetectedMediaItem(
+            url = base.toString(),
+            title = "Sample Reddit",
+            qualityLabel = "DASH Stream",
+            platform = MediaPlatform.REDDIT,
+            isDash = true
+        )
+        val parsed = MediaExtractor.parseDashMpdXml(mpdXml, base, parent)
+        assertEquals(3, parsed.size)
+        val v1080 = parsed.first { it.resolutionHeight == 1080 }
+        assertEquals("https://v.redd.it/abc/DASH_1080.mp4", v1080.url)
+        assertEquals("https://v.redd.it/abc/DASH_audio.mp4", v1080.companionAudioUrl)
+        assertEquals(90L, v1080.durationSeconds)
+        assertTrue(v1080.contentLength > 0L)
+        assertTrue(parsed.any { it.isAudioOnly && it.url == "https://v.redd.it/abc/DASH_audio.mp4" })
+    }
+}
