@@ -243,7 +243,19 @@ data class AppStrings(
     val openReleasesPageBtn: String,
     val updateErrorTitle: String,
     val updateErrorPrefix: String,
-    val retryBtn: String
+    val retryBtn: String,
+    // Storage Location
+    val storageSectionTitle: String,
+    val storageCurrentPathLabel: String,
+    val storageCurrentHint: String,
+    val storageModeSubfolder: String,
+    val storageModeDownloadsRoot: String,
+    val storageModeCustom: String,
+    val storagePickFolderBtn: String,
+    val storageOpenFolderBtn: String,
+    val storageInternalLabel: String,
+    val msgStorageUpdated: String,
+    val msgOpenFolderFailed: String
 )
 
 val ViAppStrings = AppStrings(
@@ -467,7 +479,18 @@ val ViAppStrings = AppStrings(
     openReleasesPageBtn = "Mở trang Releases",
     updateErrorTitle = "Không thể kiểm tra cập nhật",
     updateErrorPrefix = "Lỗi cập nhật:",
-    retryBtn = "Thử lại"
+    retryBtn = "Thử lại",
+    storageSectionTitle = "Vị trí lưu trữ tải về",
+    storageCurrentPathLabel = "Thư mục hiện tại:",
+    storageCurrentHint = "Các tệp tải xong sẽ được lưu vào thư mục này. Bạn có thể chọn nhanh thư mục Tải xuống hoặc chọn bất kỳ thư mục nào trên máy / thẻ nhớ.",
+    storageModeSubfolder = "Downloads/Download",
+    storageModeDownloadsRoot = "Downloads",
+    storageModeCustom = "Thư mục tùy chọn",
+    storagePickFolderBtn = "Chọn thư mục",
+    storageOpenFolderBtn = "Mở thư mục",
+    storageInternalLabel = "Bộ nhớ trong",
+    msgStorageUpdated = "Đã đổi vị trí lưu thành:",
+    msgOpenFolderFailed = "Không mở được trình quản lý tệp trên máy"
 )
 
 val EnAppStrings = AppStrings(
@@ -691,7 +714,18 @@ val EnAppStrings = AppStrings(
     openReleasesPageBtn = "Open Releases Page",
     updateErrorTitle = "Update Check Failed",
     updateErrorPrefix = "Update error:",
-    retryBtn = "Retry"
+    retryBtn = "Retry",
+    storageSectionTitle = "Download Save Location",
+    storageCurrentPathLabel = "Current folder:",
+    storageCurrentHint = "Finished downloads are saved to this folder. Pick a Downloads preset or choose any custom folder on your device or SD card.",
+    storageModeSubfolder = "Downloads/Download",
+    storageModeDownloadsRoot = "Downloads",
+    storageModeCustom = "Custom folder",
+    storagePickFolderBtn = "Choose folder",
+    storageOpenFolderBtn = "Open folder",
+    storageInternalLabel = "Internal storage",
+    msgStorageUpdated = "Save location changed to:",
+    msgOpenFolderFailed = "Could not open a file manager on this device"
 )
 
 fun stringsForLanguage(language: AppLanguage): AppStrings = when (language) {

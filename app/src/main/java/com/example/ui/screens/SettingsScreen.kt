@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -24,7 +26,10 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.OpenInNew
@@ -65,6 +70,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
+import com.example.data.preferences.DownloadFolderMode
 import com.example.data.preferences.UserSettings
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.AppLanguage
@@ -75,6 +81,7 @@ import com.example.ui.theme.ThemeMode
 import com.example.update.AppUpdater
 import com.example.update.UpdateState
 import com.example.util.BatteryOptimizationHelper
+import com.example.util.FileOpener
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -83,6 +90,9 @@ fun SettingsScreen(
     settings: UserSettings,
     updateState: UpdateState = UpdateState.Idle,
     onCheckForUpdate: () -> Unit = {},
+    onDownloadFolderModeChange: (DownloadFolderMode) -> Unit = {},
+    onCustomFolderSelected: (uri: String, displayName: String) -> Unit = { _, _ -> },
+    onShowMessage: (String) -> Unit = {},
     onDefaultThreadsChange: (Int) -> Unit,
     onMaxConcurrentChange: (Int) -> Unit,
     onAutoCatchClipboardChange: (Boolean) -> Unit,
@@ -97,6 +107,22 @@ fun SettingsScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val displayName = FileOpener.formatTreeUriDisplayName(
+                uriString = treeUri.toString(),
+                internalLabel = strings.storageInternalLabel
+            )
+            onCustomFolderSelected(treeUri.toString(), displayName.ifBlank { strings.storageModeCustom })
+        }
+    }
 
     var isIgnoringBatteryOpt by remember {
         mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
@@ -185,6 +211,127 @@ fun SettingsScreen(
                             onClick = { onMaxConcurrentChange(count) },
                             label = { Text("$count ${strings.filesUnit}") }
                         )
+                    }
+                }
+            }
+        }
+
+        // Download Save Location Card
+        val currentFolderDisplay = when (settings.downloadFolderMode) {
+            DownloadFolderMode.DOWNLOAD_SUBFOLDER -> "${strings.storageInternalLabel}/Downloads/Download"
+            DownloadFolderMode.DOWNLOADS_ROOT -> "${strings.storageInternalLabel}/Downloads"
+            DownloadFolderMode.CUSTOM_TREE -> settings.customFolderDisplayName
+                ?: FileOpener.formatTreeUriDisplayName(settings.customFolderUri, strings.storageInternalLabel)
+                .ifBlank { "${strings.storageInternalLabel}/Downloads/Download" }
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_storage_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Text(strings.storageSectionTitle, style = MaterialTheme.typography.titleMedium)
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = strings.storageCurrentPathLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = currentFolderDisplay,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                Text(
+                    text = strings.storageCurrentHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = settings.downloadFolderMode == DownloadFolderMode.DOWNLOAD_SUBFOLDER,
+                        onClick = { onDownloadFolderModeChange(DownloadFolderMode.DOWNLOAD_SUBFOLDER) },
+                        label = { Text(strings.storageModeSubfolder) },
+                        modifier = Modifier.testTag("storage_mode_subfolder_chip")
+                    )
+                    FilterChip(
+                        selected = settings.downloadFolderMode == DownloadFolderMode.DOWNLOADS_ROOT,
+                        onClick = { onDownloadFolderModeChange(DownloadFolderMode.DOWNLOADS_ROOT) },
+                        label = { Text(strings.storageModeDownloadsRoot) },
+                        modifier = Modifier.testTag("storage_mode_downloads_root_chip")
+                    )
+                    FilterChip(
+                        selected = settings.downloadFolderMode == DownloadFolderMode.CUSTOM_TREE,
+                        onClick = {
+                            if (!settings.customFolderUri.isNullOrBlank()) {
+                                onDownloadFolderModeChange(DownloadFolderMode.CUSTOM_TREE)
+                            } else {
+                                runCatching { folderPickerLauncher.launch(null) }
+                            }
+                        },
+                        label = { Text(strings.storageModeCustom) },
+                        modifier = Modifier.testTag("storage_mode_custom_chip")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { runCatching { folderPickerLauncher.launch(null) } },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_pick_folder_button")
+                    ) {
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(strings.storagePickFolderBtn, maxLines = 1)
+                    }
+                    Button(
+                        onClick = {
+                            val opened = FileOpener.openDownloadFolder(
+                                context = context,
+                                folderMode = settings.downloadFolderMode,
+                                customFolderUri = settings.customFolderUri
+                            )
+                            if (!opened) {
+                                onShowMessage(strings.msgOpenFolderFailed)
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_open_folder_button")
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(strings.storageOpenFolderBtn, maxLines = 1)
                     }
                 }
             }

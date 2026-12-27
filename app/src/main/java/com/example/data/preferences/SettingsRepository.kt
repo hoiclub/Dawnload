@@ -15,6 +15,12 @@ import kotlinx.coroutines.flow.map
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "download_settings")
 
+enum class DownloadFolderMode {
+    DOWNLOAD_SUBFOLDER,
+    DOWNLOADS_ROOT,
+    CUSTOM_TREE
+}
+
 data class UserSettings(
     val defaultThreads: Int = 8,
     val maxConcurrentDownloads: Int = 3,
@@ -23,7 +29,10 @@ data class UserSettings(
     val adBlockEnabled: Boolean = true,
     val wifiOnly: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val language: AppLanguage = AppLanguage.VI
+    val language: AppLanguage = AppLanguage.VI,
+    val downloadFolderMode: DownloadFolderMode = DownloadFolderMode.DOWNLOAD_SUBFOLDER,
+    val customFolderUri: String? = null,
+    val customFolderDisplayName: String? = null
 )
 
 class SettingsRepository(private val context: Context) {
@@ -37,9 +46,21 @@ class SettingsRepository(private val context: Context) {
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val LANGUAGE = stringPreferencesKey("app_language")
+        val DOWNLOAD_FOLDER_MODE = stringPreferencesKey("download_folder_mode")
+        val CUSTOM_FOLDER_URI = stringPreferencesKey("custom_folder_uri")
+        val CUSTOM_FOLDER_DISPLAY_NAME = stringPreferencesKey("custom_folder_display_name")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
+        val customUri = prefs[Keys.CUSTOM_FOLDER_URI]?.takeIf { it.isNotBlank() }
+        val rawMode = runCatching {
+            DownloadFolderMode.valueOf(prefs[Keys.DOWNLOAD_FOLDER_MODE] ?: DownloadFolderMode.DOWNLOAD_SUBFOLDER.name)
+        }.getOrDefault(DownloadFolderMode.DOWNLOAD_SUBFOLDER)
+        val effectiveMode = if (rawMode == DownloadFolderMode.CUSTOM_TREE && customUri == null) {
+            DownloadFolderMode.DOWNLOAD_SUBFOLDER
+        } else {
+            rawMode
+        }
         UserSettings(
             defaultThreads = (prefs[Keys.DEFAULT_THREADS] ?: 8).coerceIn(1, 16),
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 5),
@@ -52,7 +73,10 @@ class SettingsRepository(private val context: Context) {
             }.getOrDefault(ThemeMode.SYSTEM),
             language = runCatching {
                 AppLanguage.valueOf(prefs[Keys.LANGUAGE] ?: AppLanguage.VI.name)
-            }.getOrDefault(AppLanguage.VI)
+            }.getOrDefault(AppLanguage.VI),
+            downloadFolderMode = effectiveMode,
+            customFolderUri = customUri,
+            customFolderDisplayName = prefs[Keys.CUSTOM_FOLDER_DISPLAY_NAME]?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -86,5 +110,17 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLanguage(language: AppLanguage) {
         context.dataStore.edit { it[Keys.LANGUAGE] = language.name }
+    }
+
+    suspend fun setDownloadFolderMode(mode: DownloadFolderMode) {
+        context.dataStore.edit { it[Keys.DOWNLOAD_FOLDER_MODE] = mode.name }
+    }
+
+    suspend fun setCustomDownloadFolder(uri: String, displayName: String) {
+        context.dataStore.edit {
+            it[Keys.DOWNLOAD_FOLDER_MODE] = DownloadFolderMode.CUSTOM_TREE.name
+            it[Keys.CUSTOM_FOLDER_URI] = uri
+            it[Keys.CUSTOM_FOLDER_DISPLAY_NAME] = displayName
+        }
     }
 }

@@ -74,6 +74,22 @@ class MultiThreadDownloadEngine(
     private val repository: DownloadRepository,
     private val settingsRepository: SettingsRepository
 ) {
+    companion object {
+        fun isFullFileResponse(
+            httpCode: Int,
+            useQueryRange: Boolean,
+            contentLength: Long,
+            knownTotalBytes: Long,
+            requestedChunkSize: Long
+        ): Boolean {
+            if (httpCode != 200) return false
+            if (!useQueryRange) return true
+            // googlevideo.com normally returns HTTP 200 (not 206) for &range=start-end chunk requests.
+            // Only treat it as a full-file response if the server clearly ignored &range=.
+            return knownTotalBytes > 0L && contentLength >= knownTotalBytes && knownTotalBytes > requestedChunkSize
+        }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -861,14 +877,29 @@ class MultiThreadDownloadEngine(
             throw IllegalStateException("Tệp tải về không hợp lệ hoặc quá nhỏ ($actualLen bytes)")
         }
         val finalSize = if (task.totalBytes > 0L && actualLen > 0L) actualLen else actualLen
-        val publicUri = FileOpener.exportToPublicDownloads(
-            context = context,
+        val publicUri = exportFinishedFile(
             localFile = targetFile,
             displayName = task.fileName,
             mimeType = task.mimeType
         )
         repository.markCompleted(taskId, finalSize, publicUri)
         _events.tryEmit(EngineEvent.DownloadCompleted(taskId, task.fileName))
+    }
+
+    private suspend fun exportFinishedFile(
+        localFile: File,
+        displayName: String,
+        mimeType: String
+    ): String? {
+        val currentSettings = settingsRepository.settingsFlow.first()
+        return FileOpener.exportDownloadedFile(
+            context = context,
+            localFile = localFile,
+            displayName = displayName,
+            mimeType = mimeType,
+            folderMode = currentSettings.downloadFolderMode,
+            customFolderUri = currentSettings.customFolderUri
+        )
     }
 
     private fun isHlsTask(url: String, mimeType: String): Boolean {
@@ -1122,8 +1153,7 @@ class MultiThreadDownloadEngine(
             mimeType = "video/mp4",
             etag = null
         )
-        val publicUri = FileOpener.exportToPublicDownloads(
-            context = context,
+        val publicUri = exportFinishedFile(
             localFile = targetFile,
             displayName = task.fileName,
             mimeType = "video/mp4"
@@ -1162,8 +1192,7 @@ class MultiThreadDownloadEngine(
                 category = FileCategory.AUDIO,
                 totalBytes = finalSize
             )
-            val publicUri = FileOpener.exportToPublicDownloads(
-                context = context,
+            val publicUri = exportFinishedFile(
                 localFile = finalFile,
                 displayName = finalFile.name,
                 mimeType = extracted.mimeType
@@ -1209,8 +1238,7 @@ class MultiThreadDownloadEngine(
                 mimeType = task.mimeType,
                 etag = task.etag
             )
-            val publicUri = FileOpener.exportToPublicDownloads(
-                context = context,
+            val publicUri = exportFinishedFile(
                 localFile = outputVideoFile,
                 displayName = outputVideoFile.name,
                 mimeType = task.mimeType
@@ -1422,8 +1450,8 @@ class MultiThreadDownloadEngine(
             }
             if (plainFinished) return@coroutineScope
 
-            // Strategy 2 (&range= query param) and Strategy 3 (HTTP Range: header) sequential 1 MB chunks.
-            val chunkBytes = 1024L * 1024L
+            // Strategy 2 (&range= query param) and Strategy 3 (HTTP Range: header) sequential 2 MB chunks.
+            val chunkBytes = 2L * 1024L * 1024L
             val chunkModes = listOf(true, false) // true = &range= query param, false = HTTP Range header
             for (useQueryRange in chunkModes) {
                 if (!isActive) return@coroutineScope
@@ -1457,6 +1485,7 @@ class MultiThreadDownloadEngine(
                             .build()
                         var chunkRead = 0L
                         val reqStart = offset
+                        val requestedSize = (endByte - reqStart) + 1L
                         client.newCall(req).execute().use { resp ->
                             if (resp.code in setOf(401, 403)) {
                                 throw HttpForbiddenException(resp.code, "$errorPrefix HTTP ${resp.code}")
@@ -1481,7 +1510,14 @@ class MultiThreadDownloadEngine(
                                 onTotalBytesKnown?.invoke(knownLen)
                             }
                             val body = resp.body ?: throw IllegalStateException("Phản hồi rỗng từ máy chủ")
-                            if (resp.code == 200 && reqStart > 0L) {
+                            val fullFileResp = isFullFileResponse(
+                                httpCode = resp.code,
+                                useQueryRange = useQueryRange,
+                                contentLength = body.contentLength(),
+                                knownTotalBytes = knownLen,
+                                requestedChunkSize = requestedSize
+                            )
+                            if (fullFileResp && reqStart > 0L) {
                                 // Server ignored range and returned from byte 0; restart cleanly.
                                 raf.seek(0L)
                                 raf.setLength(0L)
@@ -1498,7 +1534,7 @@ class MultiThreadDownloadEngine(
                                     onBytesWritten(offset + chunkRead)
                                 }
                             }
-                            if (resp.code == 200) {
+                            if (fullFileResp) {
                                 offset = chunkRead
                                 modeSucceeded = true
                                 return@use
@@ -1511,7 +1547,6 @@ class MultiThreadDownloadEngine(
                             }
                             break
                         }
-                        val requestedSize = (endByte - reqStart) + 1L
                         offset += chunkRead
                         if (knownLen <= 0L && chunkRead < requestedSize) {
                             modeSucceeded = true

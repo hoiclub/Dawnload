@@ -931,6 +931,32 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { settingsRepository.setLanguage(language) }
     }
 
+    fun setDownloadFolderMode(mode: com.example.data.preferences.DownloadFolderMode) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            settingsRepository.setDownloadFolderMode(mode)
+            val label = when (mode) {
+                com.example.data.preferences.DownloadFolderMode.DOWNLOAD_SUBFOLDER -> str.storageModeSubfolder
+                com.example.data.preferences.DownloadFolderMode.DOWNLOADS_ROOT -> str.storageModeDownloadsRoot
+                com.example.data.preferences.DownloadFolderMode.CUSTOM_TREE ->
+                    settings.value.customFolderDisplayName ?: str.storageModeCustom
+            }
+            _snackbarMessage.value = "${str.msgStorageUpdated} $label"
+        }
+    }
+
+    fun setCustomDownloadFolder(uriString: String, displayName: String) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            settingsRepository.setCustomDownloadFolder(uriString, displayName)
+            _snackbarMessage.value = "${str.msgStorageUpdated} $displayName"
+        }
+    }
+
+    fun showMessage(message: String) {
+        _snackbarMessage.value = message
+    }
+
     fun checkForAppUpdate() {
         val str = stringsForLanguage(settings.value.language)
         if (_updateState.value is UpdateState.Checking || _updateState.value is UpdateState.Downloading) return

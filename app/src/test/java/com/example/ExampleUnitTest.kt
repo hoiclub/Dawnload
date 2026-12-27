@@ -367,4 +367,97 @@ class ExampleUnitTest {
         assertTrue(com.example.engine.YouTubeExtractor.shouldSkipClient("ios", setOf("ANDROID_VR", "IOS")))
         assertFalse(com.example.engine.YouTubeExtractor.shouldSkipClient("WEB_EMBEDDED_PLAYER", setOf("ANDROID_VR", "IOS")))
     }
+
+    @Test
+    fun `googlevideo query range http 200 chunk is not treated as full file`() {
+        val total = 59_055_800L
+        val chunk = 2_097_152L
+        // googlevideo.com returns HTTP 200 for &range=start-end chunks
+        assertFalse(
+            com.example.engine.MultiThreadDownloadEngine.isFullFileResponse(
+                httpCode = 200,
+                useQueryRange = true,
+                contentLength = chunk,
+                knownTotalBytes = total,
+                requestedChunkSize = chunk
+            )
+        )
+        // HTTP 200 with unknown length on &range= must still continue chunk loop
+        assertFalse(
+            com.example.engine.MultiThreadDownloadEngine.isFullFileResponse(
+                httpCode = 200,
+                useQueryRange = true,
+                contentLength = chunk,
+                knownTotalBytes = -1L,
+                requestedChunkSize = chunk
+            )
+        )
+        // HTTP 200 ignoring &range= and returning full file IS a full-file response
+        assertTrue(
+            com.example.engine.MultiThreadDownloadEngine.isFullFileResponse(
+                httpCode = 200,
+                useQueryRange = true,
+                contentLength = total,
+                knownTotalBytes = total,
+                requestedChunkSize = chunk
+            )
+        )
+        // HTTP 200 for standard HTTP Range header IS a full-file response
+        assertTrue(
+            com.example.engine.MultiThreadDownloadEngine.isFullFileResponse(
+                httpCode = 200,
+                useQueryRange = false,
+                contentLength = total,
+                knownTotalBytes = total,
+                requestedChunkSize = chunk
+            )
+        )
+        // HTTP 206 is always partial
+        assertFalse(
+            com.example.engine.MultiThreadDownloadEngine.isFullFileResponse(
+                httpCode = 206,
+                useQueryRange = false,
+                contentLength = chunk,
+                knownTotalBytes = total,
+                requestedChunkSize = chunk
+            )
+        )
+    }
+
+    @Test
+    fun `download folder mode resolution and saf tree uri formatting`() {
+        assertEquals(
+            "Download",
+            com.example.util.FileOpener.resolveDownloadsSubfolder(
+                com.example.data.preferences.DownloadFolderMode.DOWNLOAD_SUBFOLDER
+            )
+        )
+        assertEquals(
+            null,
+            com.example.util.FileOpener.resolveDownloadsSubfolder(
+                com.example.data.preferences.DownloadFolderMode.DOWNLOADS_ROOT
+            )
+        )
+        assertEquals(
+            "Bộ nhớ trong/Movies/MyVideos",
+            com.example.util.FileOpener.formatTreeUriDisplayName(
+                "content://com.android.externalstorage.documents/tree/primary%3AMovies%2FMyVideos",
+                "Bộ nhớ trong"
+            )
+        )
+        assertEquals(
+            "ABCD-1234/Music",
+            com.example.util.FileOpener.formatTreeUriDisplayName(
+                "content://com.android.externalstorage.documents/tree/ABCD-1234%3AMusic",
+                "Bộ nhớ trong"
+            )
+        )
+        assertEquals(
+            "Bộ nhớ trong",
+            com.example.util.FileOpener.formatTreeUriDisplayName(
+                "content://com.android.externalstorage.documents/tree/primary%3A",
+                "Bộ nhớ trong"
+            )
+        )
+    }
 }
