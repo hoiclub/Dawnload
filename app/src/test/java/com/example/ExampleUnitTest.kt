@@ -460,4 +460,83 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `hls master parser expands 240p 360p 480p 720p 1080p portrait and audio without tiny manifest size`() {
+        val master = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default",DEFAULT=YES,URI="audio/index.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=426x240,AUDIO="aud"
+            240p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud"
+            360p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480,NAME=480p,AUDIO="aud"
+            480p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=720x1280,AUDIO="aud"
+            720p/index.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="aud"
+            1080p/index.m3u8
+        """.trimIndent()
+
+        val base = java.net.URL("https://cdn.example.org/videos/42/master.m3u8")
+        val parent = com.example.engine.DetectedMediaItem(
+            url = base.toString(),
+            title = "Regular Web Video",
+            qualityLabel = "HLS Stream",
+            contentLength = 482L, // tiny manifest size must NOT leak to variants
+            durationSeconds = 120L,
+            platform = MediaPlatform.HLS,
+            isHls = true
+        )
+
+        val variants = MediaExtractor.parseHlsMasterVariants(master, base, parent)
+        val videos = variants.filter { !it.isAudioOnly }
+        val audios = variants.filter { it.isAudioOnly }
+
+        assertEquals(listOf(1080, 720, 480, 360, 240), videos.map { it.resolutionHeight })
+        assertEquals(1, audios.size)
+        assertEquals("https://cdn.example.org/videos/42/audio/index.m3u8", audios.first().url)
+        assertTrue(videos.all { it.companionAudioUrl == "https://cdn.example.org/videos/42/audio/index.m3u8" })
+        // Portrait 720x1280 must be labeled 720p HD, not 1280p
+        assertEquals("720p HD", videos.first { it.resolutionHeight == 720 }.qualityLabel)
+        assertEquals("240p", videos.first { it.resolutionHeight == 240 }.qualityLabel)
+        assertEquals("360p", videos.first { it.resolutionHeight == 360 }.qualityLabel)
+        // Estimated size must be based on bitrate * duration, NOT 482 bytes manifest size
+        assertEquals((5_000_000L * 120L) / 8L, videos.first { it.resolutionHeight == 1080 }.contentLength)
+        assertTrue(videos.all { it.isEstimatedSize && it.contentLength > 1_000_000L })
+    }
+
+    @Test
+    fun `regular web junk filter parent master inference and unknown quality height`() {
+        assertTrue(MediaExtractor.isLikelyJunkMediaUrl("https://cdn.example.org/assets/blank.mp4"))
+        assertTrue(MediaExtractor.isLikelyJunkMediaUrl("https://cdn.example.org/v/init.mp4"))
+        assertTrue(MediaExtractor.isLikelyJunkMediaUrl("https://cdn.example.org/thumb/sprite_01.mp4"))
+        assertFalse(MediaExtractor.isLikelyJunkMediaUrl("https://cdn.example.org/movies/ep01_720p.mp4"))
+
+        val inferred = MediaExtractor.inferCandidateMasterHlsUrls("https://cdn.example.org/hls/720p/index.m3u8?tok=abc")
+        assertTrue(inferred.contains("https://cdn.example.org/hls/master.m3u8?tok=abc"))
+        assertTrue(inferred.contains("https://cdn.example.org/hls/playlist.m3u8?tok=abc"))
+        assertTrue(MediaExtractor.inferCandidateMasterHlsUrls("https://cdn.example.org/hls/video.m3u8").isEmpty())
+
+        val unknownHls = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://cdn.example.org/stream/master.m3u8",
+            pageUrl = "https://example.org/watch",
+            pageTitle = "Watch",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(unknownHls)
+        assertEquals(0, unknownHls!!.resolutionHeight)
+
+        val mp4240 = MediaExtractor.classifyInterceptedUrl(
+            requestUrl = "https://cdn.example.org/videos/clip_240p.mp4",
+            pageUrl = "https://example.org/watch",
+            pageTitle = "Watch",
+            userAgent = null,
+            cookie = null
+        )
+        assertNotNull(mp4240)
+        assertEquals(240, mp4240!!.resolutionHeight)
+        assertEquals("240p", mp4240.qualityLabel)
+    }
 }

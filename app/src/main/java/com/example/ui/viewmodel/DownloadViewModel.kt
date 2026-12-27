@@ -122,6 +122,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     val detectedMedia: StateFlow<List<DetectedMediaItem>> = _detectedMedia.asStateFlow()
     private val expandedHlsUrls = HashSet<String>()
     private val expandedDashUrls = HashSet<String>()
+    private val expandedMasterUrls = HashSet<String>()
     private val probedMediaUrls = HashSet<String>()
 
     private val _standaloneQualityItems = MutableStateFlow<List<DetectedMediaItem>?>(null)
@@ -349,6 +350,16 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             lastExtractedYtVideoId = ytId
             verifiedYtVideoIds.remove(ytId)
             launchYouTubePageExtraction(pageUrl, pageTitle, ytId)
+            return
+        }
+        // Regular websites: clear expansion/probe caches and re-expand + re-probe existing items
+        val currentItems = _detectedMedia.value.filter { !it.extractAudioFromVideo }
+        expandedHlsUrls.clear()
+        expandedDashUrls.clear()
+        expandedMasterUrls.clear()
+        probedMediaUrls.clear()
+        if (currentItems.isNotEmpty()) {
+            recordDetectedMedia(currentItems)
         }
     }
 
@@ -606,6 +617,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         recordDetectedMedia(listOf(item))
     }
 
+    private fun isGenericQualityLabel(label: String): Boolean {
+        val l = label.trim().lowercase()
+        return l.isBlank() || l in setOf("auto", "video", "hls stream", "dash stream", "gốc / auto", "gốc (hd)", "hd / auto")
+    }
+
     fun recordDetectedMedia(items: List<DetectedMediaItem>) {
         if (!settings.value.autoSniffBrowserMedia || items.isEmpty()) return
         val activeYt = lastExtractedYtVideoId
@@ -613,20 +629,22 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             items.filter { it.isVerifiedStream || it.platform != MediaPlatform.YOUTUBE || it.isHls }
         } else {
             items
-        }
+        }.filterNot { MediaExtractor.isLikelyJunkMediaUrl(it.url) }
         if (filteredIncoming.isEmpty()) return
         val str = stringsForLanguage(settings.value.language)
         _detectedMedia.update { current ->
             val merged = LinkedHashMap<String, DetectedMediaItem>()
             for (existing in current) {
-                if (!existing.extractAudioFromVideo) {
+                if (!existing.extractAudioFromVideo && existing.url !in expandedMasterUrls) {
                     merged[existing.uniqueKey] = existing
                 }
             }
             for (item in filteredIncoming) {
                 if (item.extractAudioFromVideo) continue
+                if (item.url in expandedMasterUrls) continue
                 val prev = merged[item.uniqueKey]
                 val bestDuration = maxOf(item.durationSeconds, prev?.durationSeconds ?: -1L)
+                val isStream = item.isHls || item.isDash || prev?.isHls == true || prev?.isDash == true
                 val bestSize = when {
                     item.contentLength > 0 && !item.isEstimatedSize -> item.contentLength
                     prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> prev.contentLength
@@ -642,12 +660,30 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 val mergedItem = if (prev == null) {
                     item
                 } else {
-                    val primary = if (item.resolutionHeight > prev.resolutionHeight) item else prev
+                    val primary = when {
+                        (item.isHls && !prev.isHls) || (item.isDash && !prev.isDash) -> item
+                        (prev.isHls && !item.isHls) || (prev.isDash && !item.isDash) -> prev
+                        item.resolutionHeight > prev.resolutionHeight -> item
+                        prev.resolutionHeight > item.resolutionHeight -> prev
+                        !isGenericQualityLabel(item.qualityLabel) && isGenericQualityLabel(prev.qualityLabel) -> item
+                        else -> prev
+                    }
+                    val chosenLabel = if (!isGenericQualityLabel(primary.qualityLabel)) {
+                        primary.qualityLabel
+                    } else if (!isGenericQualityLabel(item.qualityLabel)) {
+                        item.qualityLabel
+                    } else {
+                        prev.qualityLabel
+                    }
                     primary.copy(
+                        qualityLabel = chosenLabel,
+                        resolutionHeight = maxOf(item.resolutionHeight, prev.resolutionHeight),
                         durationSeconds = bestDuration,
-                        contentLength = bestSize,
-                        isEstimatedSize = bestEst,
+                        contentLength = if (isStream && bestSize in 1L..20_000L) -1L else bestSize,
+                        isEstimatedSize = if (isStream && bestSize in 1L..20_000L) false else bestEst,
                         bitrateBps = maxOf(item.bitrateBps, prev.bitrateBps),
+                        isHls = item.isHls || prev.isHls,
+                        isDash = (item.isDash || prev.isDash) && !(item.isHls || prev.isHls),
                         companionAudioUrl = primary.companionAudioUrl ?: prev.companionAudioUrl,
                         companionAudioMime = primary.companionAudioMime ?: prev.companionAudioMime,
                         companionAudioSize = maxOf(primary.companionAudioSize, prev.companionAudioSize),
@@ -657,22 +693,28 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 merged[mergedItem.uniqueKey] = mergedItem
             }
 
+            // Drop tiny junk video files (e.g. < 40 KB tracking pixels/error pages) unless they are streams
+            val validValues = merged.values.filter { item ->
+                item.isHls || item.isDash || item.isVerifiedStream || item.isAudioOnly ||
+                    item.contentLength <= 0L || item.contentLength >= 40_000L
+            }.ifEmpty { merged.values.toList() }
+
             // Propagate any known duration on this page across all streams missing duration
-            val knownDuration = merged.values
+            val knownDuration = validValues
                 .map { it.durationSeconds }
                 .firstOrNull { it > 0L } ?: -1L
 
             // If fallback YouTube adaptive video streams lack companionAudioUrl, attach native audio stream if detected
-            val fallbackAacAudio = merged.values.firstOrNull {
+            val fallbackAacAudio = validValues.firstOrNull {
                 it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
                     it.mimeType.contains("mp4", true)
             }
-            val fallbackWebmAudio = merged.values.firstOrNull {
+            val fallbackWebmAudio = validValues.firstOrNull {
                 it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
                     it.mimeType.contains("webm", true)
             }
 
-            val enrichedList = merged.values.map { item ->
+            val enrichedList = validValues.map { item ->
                 val dur = if (item.durationSeconds > 0L) item.durationSeconds else knownDuration
                 val estSize = if (item.contentLength <= 0L && item.bitrateBps > 0L && dur > 0L) {
                     (item.bitrateBps * dur) / 8L
@@ -708,7 +750,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             enrichedList
                 .sortedWith(
                     compareBy<DetectedMediaItem> { it.isAudioOnly }
+                        .thenByDescending { it.resolutionHeight > 0 }
                         .thenByDescending { it.resolutionHeight }
+                        .thenByDescending { it.contentLength >= 150_000L || it.isHls || it.isDash }
                         .thenByDescending { it.contentLength }
                         .thenByDescending { it.detectedAt }
                 )
@@ -721,6 +765,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 viewModelScope.launch {
                     val variants = engine.expandHlsVariants(hls)
                     if (variants.isNotEmpty()) {
+                        val expandedToDifferentUrls = variants.any { it.url != hls.url }
+                        if (expandedToDifferentUrls) {
+                            expandedMasterUrls.add(hls.url)
+                            _detectedMedia.update { list -> list.filterNot { it.url == hls.url } }
+                        }
                         recordDetectedMedia(variants)
                     }
                 }
@@ -733,6 +782,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 viewModelScope.launch {
                     val variants = engine.expandDashVariants(dash)
                     if (variants.isNotEmpty()) {
+                        expandedMasterUrls.add(dash.url)
+                        _detectedMedia.update { list -> list.filterNot { it.url == dash.url } }
                         recordDetectedMedia(variants)
                     }
                 }
@@ -742,7 +793,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         // Probe real file size / HLS duration / hidden HLS or DASH Content-Type asynchronously
         filteredIncoming.filter {
             !it.extractAudioFromVideo && (it.contentLength <= 0L || (it.isHls && it.durationSeconds <= 0L))
-        }.take(12).forEach { candidate ->
+        }.take(16).forEach { candidate ->
             if (probedMediaUrls.add(candidate.url)) {
                 viewModelScope.launch {
                     val probed = engine.probeMediaMetadata(candidate)
@@ -762,6 +813,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         _detectedMedia.value = emptyList()
         expandedHlsUrls.clear()
         expandedDashUrls.clear()
+        expandedMasterUrls.clear()
         probedMediaUrls.clear()
     }
 

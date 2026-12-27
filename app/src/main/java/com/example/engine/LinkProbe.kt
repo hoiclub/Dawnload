@@ -123,109 +123,165 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
             )
         }
 
-        val headAttempt = runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .head()
-                .header("User-Agent", ua)
-                .apply {
-                    if (!referer.isNullOrBlank()) header("Referer", referer)
-                    if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+        val expectsMedia = suggestedMimeType?.let {
+            it.startsWith("video/", true) || it.startsWith("audio/", true)
+        } == true
+        val refererModes = if (!referer.isNullOrBlank()) listOf<String?>(referer, null) else listOf<String?>(null)
+
+        fun isInvalidMediaResponse(respMime: String): Boolean {
+            if (!expectsMedia) return false
+            val m = respMime.lowercase()
+            return m.startsWith("text/") || m.contains("html") || m.contains("json") || m.startsWith("image/")
+        }
+
+        var headAttempt: ProbeResult? = null
+        for (ref in refererModes) {
+            val res = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .head()
+                    .header("User-Agent", ua)
+                    .apply {
+                        if (!ref.isNullOrBlank()) header("Referer", ref)
+                        if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                    }
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val resolved = resp.request.url.toString()
+                    val disposition = resp.header("Content-Disposition")
+                    val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                        ?: suggestedMimeType ?: "application/octet-stream"
+                    if (isInvalidMediaResponse(contentType)) return@use null
+                    val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                    val etag = resp.header("ETag")
+                    val name = Formatters.parseContentDispositionFileName(disposition)
+                        ?: suggestedFileName?.takeIf { it.isNotBlank() }
+                        ?: resolved.substringAfterLast('/').substringBefore('?').substringBefore('#')
+                    ProbeResult(
+                        resolvedUrl = resolved,
+                        fileName = Formatters.sanitizeFileName(name, contentType),
+                        contentLength = contentLen,
+                        supportsRanges = acceptRanges && contentLen > 0,
+                        mimeType = contentType,
+                        etag = etag,
+                        isSuccess = true
+                    )
                 }
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val resolved = resp.request.url.toString()
-                val disposition = resp.header("Content-Disposition")
-                val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                    ?: suggestedMimeType ?: "application/octet-stream"
-                val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                val acceptRanges = resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                val etag = resp.header("ETag")
-                val name = Formatters.parseContentDispositionFileName(disposition)
-                    ?: suggestedFileName?.takeIf { it.isNotBlank() }
-                    ?: resolved.substringAfterLast('/').substringBefore('?').substringBefore('#')
-                ProbeResult(
-                    resolvedUrl = resolved,
-                    fileName = Formatters.sanitizeFileName(name, contentType),
-                    contentLength = contentLen,
-                    supportsRanges = acceptRanges && contentLen > 0,
-                    mimeType = contentType,
-                    etag = etag,
-                    isSuccess = true
-                )
+            }.getOrNull()
+            if (res != null) {
+                headAttempt = res
+                break
             }
-        }.getOrNull()
+        }
 
         if (headAttempt != null && headAttempt.contentLength > 0) {
             return@withContext headAttempt
         }
 
-        val rangeAttempt = runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .get()
-                .header("User-Agent", ua)
-                .header("Range", "bytes=0-0")
-                .apply {
-                    if (!referer.isNullOrBlank()) header("Referer", referer)
-                    if (!cookie.isNullOrBlank()) header("Cookie", cookie)
-                }
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful && resp.code != 206) {
-                    return@use ProbeResult(
-                        resolvedUrl = url,
-                        fileName = Formatters.sanitizeFileName(
-                            suggestedFileName ?: url.substringAfterLast('/'),
-                            suggestedMimeType
-                        ),
-                        contentLength = -1L,
-                        supportsRanges = false,
-                        mimeType = suggestedMimeType ?: "application/octet-stream",
-                        etag = null,
-                        isSuccess = false,
-                        errorMessage = "HTTP ${resp.code}: ${resp.message}"
+        var lastRangeResult: ProbeResult? = null
+        for (ref in refererModes) {
+            val res = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("User-Agent", ua)
+                    .header("Range", "bytes=0-0")
+                    .header("Accept", "*/*")
+                    .apply {
+                        if (!ref.isNullOrBlank()) header("Referer", ref)
+                        if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                    }
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        return@use ProbeResult(
+                            resolvedUrl = url,
+                            fileName = Formatters.sanitizeFileName(
+                                suggestedFileName ?: url.substringAfterLast('/'),
+                                suggestedMimeType
+                            ),
+                            contentLength = -1L,
+                            supportsRanges = false,
+                            mimeType = suggestedMimeType ?: "application/octet-stream",
+                            etag = null,
+                            isSuccess = false,
+                            errorMessage = "HTTP ${resp.code}: ${resp.message}"
+                        )
+                    }
+                    val resolved = resp.request.url.toString()
+                    val disposition = resp.header("Content-Disposition")
+                    val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                        ?: suggestedMimeType ?: "application/octet-stream"
+                    if (isInvalidMediaResponse(contentType)) {
+                        return@use ProbeResult(
+                            resolvedUrl = resolved,
+                            fileName = Formatters.sanitizeFileName(
+                                suggestedFileName ?: resolved.substringAfterLast('/'),
+                                suggestedMimeType
+                            ),
+                            contentLength = -1L,
+                            supportsRanges = false,
+                            mimeType = suggestedMimeType ?: "application/octet-stream",
+                            etag = null,
+                            isSuccess = false,
+                            errorMessage = "Máy chủ trả về trang web thay vì tệp media ($contentType)"
+                        )
+                    }
+                    val isPartial = resp.code == 206
+                    val contentRange = resp.header("Content-Range")
+                    val totalFromRange = contentRange?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                    val contentLen = if (totalFromRange > 0) totalFromRange else (resp.header("Content-Length")?.toLongOrNull() ?: -1L)
+                    val acceptRanges = isPartial || resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
+                    val etag = resp.header("ETag")
+                    val name = Formatters.parseContentDispositionFileName(disposition)
+                        ?: suggestedFileName?.takeIf { it.isNotBlank() }
+                        ?: resolved.substringAfterLast('/').substringBefore('?').substringBefore('#')
+                    ProbeResult(
+                        resolvedUrl = resolved,
+                        fileName = Formatters.sanitizeFileName(name, contentType),
+                        contentLength = contentLen,
+                        supportsRanges = acceptRanges && contentLen > 0,
+                        mimeType = contentType,
+                        etag = etag,
+                        isSuccess = true
                     )
                 }
-                val resolved = resp.request.url.toString()
-                val disposition = resp.header("Content-Disposition")
-                val contentType = resp.header("Content-Type")?.substringBefore(';')?.trim()
-                    ?: suggestedMimeType ?: "application/octet-stream"
-                val isPartial = resp.code == 206
-                val contentRange = resp.header("Content-Range")
-                val totalFromRange = contentRange?.substringAfterLast('/')?.toLongOrNull() ?: -1L
-                val contentLen = if (totalFromRange > 0) totalFromRange else (resp.header("Content-Length")?.toLongOrNull() ?: -1L)
-                val acceptRanges = isPartial || resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
-                val etag = resp.header("ETag")
-                val name = Formatters.parseContentDispositionFileName(disposition)
-                    ?: suggestedFileName?.takeIf { it.isNotBlank() }
-                    ?: resolved.substringAfterLast('/').substringBefore('?').substringBefore('#')
+            }.getOrElse { ex ->
                 ProbeResult(
-                    resolvedUrl = resolved,
-                    fileName = Formatters.sanitizeFileName(name, contentType),
-                    contentLength = contentLen,
-                    supportsRanges = acceptRanges && contentLen > 0,
-                    mimeType = contentType,
-                    etag = etag,
-                    isSuccess = true
+                    resolvedUrl = url,
+                    fileName = Formatters.sanitizeFileName(
+                        suggestedFileName ?: url.substringAfterLast('/'),
+                        suggestedMimeType
+                    ),
+                    contentLength = -1L,
+                    supportsRanges = false,
+                    mimeType = suggestedMimeType ?: "application/octet-stream",
+                    etag = null,
+                    isSuccess = false,
+                    errorMessage = ex.localizedMessage ?: "Không thể kết nối máy chủ"
                 )
             }
-        }.getOrElse { ex ->
-            ProbeResult(
-                resolvedUrl = url,
-                fileName = Formatters.sanitizeFileName(
-                    suggestedFileName ?: url.substringAfterLast('/'),
-                    suggestedMimeType
-                ),
-                contentLength = -1L,
-                supportsRanges = false,
-                mimeType = suggestedMimeType ?: "application/octet-stream",
-                etag = null,
-                isSuccess = false,
-                errorMessage = ex.localizedMessage ?: "Không thể kết nối máy chủ"
-            )
+            lastRangeResult = res
+            if (res.isSuccess) break
+            val err = res.errorMessage.orEmpty()
+            if (!err.contains("403") && !err.contains("401")) break
         }
+
+        val rangeAttempt = lastRangeResult ?: ProbeResult(
+            resolvedUrl = url,
+            fileName = Formatters.sanitizeFileName(
+                suggestedFileName ?: url.substringAfterLast('/'),
+                suggestedMimeType
+            ),
+            contentLength = -1L,
+            supportsRanges = false,
+            mimeType = suggestedMimeType ?: "application/octet-stream",
+            etag = null,
+            isSuccess = false,
+            errorMessage = "Không thể kết nối máy chủ"
+        )
 
         headAttempt ?: rangeAttempt
     }

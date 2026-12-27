@@ -68,6 +68,7 @@ sealed interface RefreshLinkOutcome {
 }
 
 private class HttpForbiddenException(val code: Int, message: String) : IllegalStateException(message)
+private class DetectedHlsPlaylistException(val resolvedUrl: String) : IllegalStateException("Detected HLS playlist")
 
 class MultiThreadDownloadEngine(
     private val context: Context,
@@ -694,6 +695,12 @@ class MultiThreadDownloadEngine(
             )
             withSegments = repository.getDownload(taskId) ?: return
             task = withSegments.task
+
+            // If probing revealed this extensionless URL is actually an HLS playlist, switch to HLS downloader
+            if (isHlsTask(task.url, task.mimeType)) {
+                executeHlsDownload(task)
+                return
+            }
         }
 
         val targetFile = File(task.localFilePath)
@@ -838,12 +845,32 @@ class MultiThreadDownloadEngine(
                         }
                     } else {
                         segmentProgress.set(0, 0L)
-                        downloadSingleStream(
-                            task = task,
-                            targetFile = downloadTargetFile,
-                            userAgent = ua,
-                            onBytesWritten = { written -> segmentProgress.set(0, written) }
-                        )
+                        try {
+                            downloadSingleStream(
+                                task = task,
+                                targetFile = downloadTargetFile,
+                                userAgent = ua,
+                                onBytesWritten = { written -> segmentProgress.set(0, written) }
+                            )
+                        } catch (hlsRedirect: DetectedHlsPlaylistException) {
+                            tickerJob.cancel()
+                            val hlsTask = task.copy(
+                                url = hlsRedirect.resolvedUrl,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                totalBytes = -1L
+                            )
+                            repository.replaceSegments(taskId, emptyList())
+                            repository.updateMetadata(
+                                taskId = taskId,
+                                totalBytes = -1L,
+                                supportsRanges = true,
+                                fileName = hlsTask.fileName,
+                                mimeType = "application/vnd.apple.mpegurl",
+                                etag = null
+                            )
+                            executeHlsDownload(hlsTask)
+                            return@coroutineScope
+                        }
                     }
                 }
             } finally {
@@ -937,54 +964,161 @@ class MultiThreadDownloadEngine(
     }
 
     /**
-     * Multi-threaded HLS (.m3u8) segment downloader: resolves master -> media playlist,
-     * supports AES-128 encrypted segments, writes segments to a temporary disk directory
-     * (avoiding OOM on HD videos), then stitches them sequentially into the output file.
+     * Multi-threaded HLS (.m3u8) segment downloader: resolves master -> media playlist (up to 2 hops),
+     * uses progressive header fallback (no forced Origin), retries transient segment failures,
+     * supports AES-128 decryption, smooth progress estimation, and separate HLS audio muxing.
      */
     private suspend fun executeHlsDownload(task: DownloadEntity) = coroutineScope {
         val ua = task.userAgent?.takeIf { it.isNotBlank() } ?: LinkProbe.DEFAULT_USER_AGENT
-        val originHeader = MediaExtractor.deriveOrigin(task.referer)
-        fun buildReq(url: String) = Request.Builder()
-            .url(url)
-            .get()
-            .header("User-Agent", ua)
-            .apply {
-                task.referer?.takeIf { it.isNotBlank() }?.let { header("Referer", it) }
-                originHeader?.let { header("Origin", it) }
-                task.cookie?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
-            }
-            .build()
+        val targetFile = File(task.localFilePath)
+        targetFile.parentFile?.mkdirs()
 
-        var playlistUrl = task.url
-        var playlistText = client.newCall(buildReq(playlistUrl)).execute().use { resp ->
+        val writeFile = if (task.extractAudioOnly || !task.secondaryAudioUrl.isNullOrBlank()) {
+            File(targetFile.parentFile, "${targetFile.name}.src_tmp")
+        } else {
+            targetFile
+        }
+
+        val discoveredAudioUrl = downloadHlsPlaylistToFile(
+            taskId = task.id,
+            playlistInputUrl = task.url,
+            outputFile = writeFile,
+            threadCount = task.threadCount,
+            userAgent = ua,
+            referer = task.referer,
+            cookie = task.cookie,
+            reportProgress = true,
+            taskFileName = task.fileName
+        )
+
+        if (task.extractAudioOnly) {
+            val finalized = finalizeExtractedAudio(task, writeFile, targetFile)
+            _events.tryEmit(EngineEvent.DownloadCompleted(task.id, finalized.name))
+            return@coroutineScope
+        }
+
+        val audioHlsOrDirect = task.secondaryAudioUrl?.takeIf { it.isNotBlank() } ?: discoveredAudioUrl
+        if (!audioHlsOrDirect.isNullOrBlank()) {
+            val tempAudioFile = File(targetFile.parentFile, "${targetFile.name}.aud_tmp")
+            try {
+                if (isHlsTask(audioHlsOrDirect, "")) {
+                    downloadHlsPlaylistToFile(
+                        taskId = task.id,
+                        playlistInputUrl = audioHlsOrDirect,
+                        outputFile = tempAudioFile,
+                        threadCount = task.threadCount.coerceAtMost(6),
+                        userAgent = ua,
+                        referer = task.referer,
+                        cookie = task.cookie,
+                        reportProgress = false,
+                        taskFileName = task.fileName
+                    )
+                } else {
+                    downloadDirectUrlToFile(audioHlsOrDirect, tempAudioFile, ua, task.referer, task.cookie)
+                }
+                val muxed = MediaTrackMuxer.muxVideoAndAudio(
+                    videoFile = writeFile,
+                    audioFile = tempAudioFile,
+                    outputFile = targetFile,
+                    isWebm = false
+                )
+                if (!muxed && writeFile.exists() && writeFile.length() > 1024L) {
+                    writeFile.copyTo(targetFile, overwrite = true)
+                }
+            } catch (_: Exception) {
+                // Keep the downloaded video cleanly even if companion audio fails
+                if (writeFile.exists() && writeFile.length() > 1024L) {
+                    writeFile.copyTo(targetFile, overwrite = true)
+                }
+            } finally {
+                runCatching { writeFile.delete() }
+                runCatching { tempAudioFile.delete() }
+            }
+        }
+
+        val finalSize = targetFile.length()
+        if (finalSize < 1024L) {
+            throw IllegalStateException("Tệp HLS tải về không hợp lệ hoặc quá nhỏ ($finalSize bytes)")
+        }
+        repository.updateMetadata(
+            taskId = task.id,
+            totalBytes = finalSize,
+            supportsRanges = true,
+            fileName = task.fileName,
+            mimeType = "video/mp4",
+            etag = null
+        )
+        val publicUri = exportFinishedFile(
+            localFile = targetFile,
+            displayName = task.fileName,
+            mimeType = "video/mp4"
+        )
+        repository.markCompleted(task.id, finalSize, publicUri)
+        _events.tryEmit(EngineEvent.DownloadCompleted(task.id, task.fileName))
+    }
+
+    private suspend fun downloadHlsPlaylistToFile(
+        taskId: Long,
+        playlistInputUrl: String,
+        outputFile: File,
+        threadCount: Int,
+        userAgent: String,
+        referer: String?,
+        cookie: String?,
+        reportProgress: Boolean,
+        taskFileName: String
+    ): String? = coroutineScope {
+        var playlistUrl = playlistInputUrl
+        var playlistText = MediaExtractor.executeWithHeaderFallback(
+            client = client,
+            url = playlistUrl,
+            userAgent = userAgent,
+            referer = referer,
+            cookie = cookie
+        ).use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Lỗi tải HLS HTTP ${resp.code}")
             playlistUrl = resp.request.url.toString()
             resp.body?.string().orEmpty()
         }
+        if (!playlistText.contains("#EXTM3U")) {
+            throw IllegalStateException("Máy chủ không trả về danh sách phát HLS hợp lệ")
+        }
 
-        // If master playlist, pick highest bandwidth stream automatically
-        if (playlistText.contains("#EXT-X-STREAM-INF")) {
+        var discoveredAudioUrl: String? = null
+        var hops = 0
+        while (playlistText.contains("#EXT-X-STREAM-INF") && hops < 2) {
+            hops++
             val base = URL(playlistUrl)
             var bestBw = -1L
             var bestUrl: String? = null
             var pendingBw = 0L
             for (line in playlistText.lines().map { it.trim() }) {
-                if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                    pendingBw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO", true)) {
+                    val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
+                    if (!uri.isNullOrBlank() && (line.contains("DEFAULT=YES", true) || discoveredAudioUrl == null)) {
+                        discoveredAudioUrl = runCatching { URL(base, uri).toString() }.getOrNull()
+                    }
+                } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                    pendingBw = Regex("(?:AVERAGE-)?BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                 } else if (line.isNotEmpty() && !line.startsWith("#")) {
                     if (pendingBw >= bestBw) {
                         bestBw = pendingBw
-                        bestUrl = URL(base, line).toString()
+                        bestUrl = runCatching { URL(base, line).toString() }.getOrNull()
                     }
                 }
             }
-            if (!bestUrl.isNullOrBlank()) {
-                playlistUrl = bestUrl
-                playlistText = client.newCall(buildReq(playlistUrl)).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("Lỗi tải playlist HTTP ${resp.code}")
-                    playlistUrl = resp.request.url.toString()
-                    resp.body?.string().orEmpty()
-                }
+            if (bestUrl.isNullOrBlank()) break
+            playlistUrl = bestUrl
+            playlistText = MediaExtractor.executeWithHeaderFallback(
+                client = client,
+                url = playlistUrl,
+                userAgent = userAgent,
+                referer = referer,
+                cookie = cookie
+            ).use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("Lỗi tải playlist HTTP ${resp.code}")
+                playlistUrl = resp.request.url.toString()
+                resp.body?.string().orEmpty()
             }
         }
 
@@ -1009,7 +1143,7 @@ class MultiThreadDownloadEngine(
                 val method = Regex("METHOD=([^,\\s]+)").find(line)?.groupValues?.getOrNull(1).orEmpty()
                 if (method.equals("AES-128", ignoreCase = true)) {
                     val uri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
-                    activeKeyUrl = if (!uri.isNullOrBlank()) URL(base, uri).toString() else null
+                    activeKeyUrl = if (!uri.isNullOrBlank()) runCatching { URL(base, uri).toString() }.getOrNull() else null
                     val ivHex = Regex("IV=([^,\\s]+)").find(line)?.groupValues?.getOrNull(1)
                     activeExplicitIv = ivHex?.let { runCatching { parseHexBytes(it) }.getOrNull() }
                 } else if (method.equals("NONE", ignoreCase = true)) {
@@ -1021,25 +1155,29 @@ class MultiThreadDownloadEngine(
             } else if (line.startsWith("#EXT-X-MAP:")) {
                 val mapUri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.getOrNull(1)
                 if (!mapUri.isNullOrBlank()) {
+                    runCatching { URL(base, mapUri).toString() }.getOrNull()?.let { mapUrl ->
+                        segments.add(
+                            HlsSegmentSpec(
+                                url = mapUrl,
+                                keyUrl = activeKeyUrl,
+                                ivBytes = activeExplicitIv,
+                                sequenceNumber = mediaSequence
+                            )
+                        )
+                    }
+                }
+            } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                runCatching { URL(base, line).toString() }.getOrNull()?.let { segUrl ->
                     segments.add(
                         HlsSegmentSpec(
-                            url = URL(base, mapUri).toString(),
+                            url = segUrl,
                             keyUrl = activeKeyUrl,
                             ivBytes = activeExplicitIv,
                             sequenceNumber = mediaSequence
                         )
                     )
+                    mediaSequence++
                 }
-            } else if (line.isNotEmpty() && !line.startsWith("#")) {
-                segments.add(
-                    HlsSegmentSpec(
-                        url = URL(base, line).toString(),
-                        keyUrl = activeKeyUrl,
-                        ivBytes = activeExplicitIv,
-                        sequenceNumber = mediaSequence
-                    )
-                )
-                mediaSequence++
             }
         }
         if (segments.isEmpty()) {
@@ -1047,58 +1185,92 @@ class MultiThreadDownloadEngine(
         }
 
         val keyCache = ConcurrentHashMap<String, ByteArray>()
-        val targetFile = File(task.localFilePath)
-        targetFile.parentFile?.mkdirs()
-        val tempDir = File(targetFile.parentFile, ".hls_tmp_${task.id}")
+        outputFile.parentFile?.mkdirs()
+        val tempDir = File(outputFile.parentFile, ".hls_tmp_${taskId}_${System.nanoTime()}")
         runCatching { tempDir.deleteRecursively() }
         tempDir.mkdirs()
 
-        repository.updateStatus(task.id, DownloadStatus.DOWNLOADING, 0L, null)
+        if (reportProgress) {
+            repository.updateStatus(taskId, DownloadStatus.DOWNLOADING, 0L, null)
+        }
         val totalBytesCounter = AtomicLong(0L)
         val completedSegs = AtomicLong(0L)
         val partFiles = Array(segments.size) { idx ->
             File(tempDir, "seg_${idx.toString().padStart(6, '0')}.part")
         }
-        val semaphore = Semaphore(task.threadCount.coerceIn(1, 16))
+        val semaphore = Semaphore(threadCount.coerceIn(1, 16))
 
-        val tickerJob = launch {
-            var lastBytes = 0L
-            var lastTime = System.currentTimeMillis()
-            while (isActive) {
-                delay(350L)
-                val now = System.currentTimeMillis()
-                val cur = totalBytesCounter.get()
-                val delta = (cur - lastBytes).coerceAtLeast(0L)
-                val speed = (delta * 1000L) / (now - lastTime).coerceAtLeast(1L)
-                lastBytes = cur
-                lastTime = now
-                liveTelemetryMap[task.id] = LiveTaskTelemetry(
-                    taskId = task.id,
-                    speedBytesPerSec = speed,
-                    downloadedBytes = cur,
-                    segmentDownloaded = emptyList()
-                )
-                publishTelemetry()
-                repository.updateProgress(task.id, cur, speed)
+        val tickerJob = if (reportProgress) {
+            launch {
+                var lastBytes = 0L
+                var lastTime = System.currentTimeMillis()
+                while (isActive) {
+                    delay(350L)
+                    val now = System.currentTimeMillis()
+                    val cur = totalBytesCounter.get()
+                    val done = completedSegs.get()
+                    val delta = (cur - lastBytes).coerceAtLeast(0L)
+                    val speed = (delta * 1000L) / (now - lastTime).coerceAtLeast(1L)
+                    lastBytes = cur
+                    lastTime = now
+                    if (done > 0L && cur > 0L) {
+                        val estTotal = ((cur / done.toDouble()) * segments.size).toLong().coerceAtLeast(cur)
+                        repository.updateMetadata(
+                            taskId = taskId,
+                            totalBytes = estTotal,
+                            supportsRanges = true,
+                            fileName = taskFileName,
+                            mimeType = "application/vnd.apple.mpegurl",
+                            etag = null
+                        )
+                    }
+                    liveTelemetryMap[taskId] = LiveTaskTelemetry(
+                        taskId = taskId,
+                        speedBytesPerSec = speed,
+                        downloadedBytes = cur,
+                        segmentDownloaded = emptyList()
+                    )
+                    publishTelemetry()
+                    repository.updateProgress(taskId, cur, speed)
+                }
             }
-        }
-
-        val writeFile = if (task.extractAudioOnly) {
-            File(targetFile.parentFile, "${targetFile.name}.src_tmp")
-        } else {
-            targetFile
-        }
+        } else null
 
         try {
             segments.mapIndexed { idx, spec ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
-                        val rawBytes = client.newCall(buildReq(spec.url)).execute().use { resp ->
-                            if (!resp.isSuccessful) throw IllegalStateException("Lỗi phân đoạn HLS ${resp.code}")
-                            resp.body?.bytes() ?: ByteArray(0)
+                        var lastErr: Exception? = null
+                        var segBytes: ByteArray? = null
+                        for (attempt in 1..3) {
+                            try {
+                                segBytes = MediaExtractor.executeWithHeaderFallback(
+                                    client = client,
+                                    url = spec.url,
+                                    userAgent = userAgent,
+                                    referer = referer,
+                                    cookie = cookie
+                                ).use { resp ->
+                                    if (!resp.isSuccessful) throw IllegalStateException("Lỗi phân đoạn HLS ${resp.code}")
+                                    resp.body?.bytes() ?: ByteArray(0)
+                                }
+                                break
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (ex: Exception) {
+                                lastErr = ex
+                                if (attempt < 3) delay(300L * attempt)
+                            }
                         }
+                        val rawBytes = segBytes ?: throw (lastErr ?: IllegalStateException("Lỗi tải phân đoạn HLS"))
                         val finalBytes = if (!spec.keyUrl.isNullOrBlank()) {
-                            val keyBytes = keyCache[spec.keyUrl] ?: client.newCall(buildReq(spec.keyUrl)).execute().use { kr ->
+                            val keyBytes = keyCache[spec.keyUrl] ?: MediaExtractor.executeWithHeaderFallback(
+                                client = client,
+                                url = spec.keyUrl,
+                                userAgent = userAgent,
+                                referer = referer,
+                                cookie = cookie
+                            ).use { kr ->
                                 if (!kr.isSuccessful) throw IllegalStateException("Lỗi tải khóa giải mã HLS ${kr.code}")
                                 val k = kr.body?.bytes() ?: ByteArray(0)
                                 if (k.size != 16) throw IllegalStateException("Khóa giải mã HLS không hợp lệ (${k.size} bytes)")
@@ -1117,7 +1289,7 @@ class MultiThreadDownloadEngine(
             }.awaitAll()
 
             val copyBuffer = ByteArray(64 * 1024)
-            FileOutputStream(writeFile).use { out ->
+            FileOutputStream(outputFile).use { out ->
                 for (partFile in partFiles) {
                     if (partFile.exists()) {
                         FileInputStream(partFile).use { input ->
@@ -1131,35 +1303,10 @@ class MultiThreadDownloadEngine(
                 }
             }
         } finally {
-            tickerJob.cancel()
+            tickerJob?.cancel()
             runCatching { tempDir.deleteRecursively() }
         }
-
-        if (task.extractAudioOnly) {
-            val finalized = finalizeExtractedAudio(task, writeFile, targetFile)
-            _events.tryEmit(EngineEvent.DownloadCompleted(task.id, finalized.name))
-            return@coroutineScope
-        }
-
-        val finalSize = targetFile.length()
-        if (finalSize < 1024L) {
-            throw IllegalStateException("Tệp HLS tải về không hợp lệ hoặc quá nhỏ ($finalSize bytes)")
-        }
-        repository.updateMetadata(
-            taskId = task.id,
-            totalBytes = finalSize,
-            supportsRanges = true,
-            fileName = task.fileName,
-            mimeType = "video/mp4",
-            etag = null
-        )
-        val publicUri = exportFinishedFile(
-            localFile = targetFile,
-            displayName = task.fileName,
-            mimeType = "video/mp4"
-        )
-        repository.markCompleted(task.id, finalSize, publicUri)
-        _events.tryEmit(EngineEvent.DownloadCompleted(task.id, task.fileName))
+        discoveredAudioUrl
     }
 
     private suspend fun finalizeExtractedAudio(
@@ -1274,19 +1421,13 @@ class MultiThreadDownloadEngine(
             return@coroutineScope
         }
 
-        val req = Request.Builder()
-            .url(url)
-            .get()
-            .header("User-Agent", userAgent)
-            .apply {
-                if (!referer.isNullOrBlank()) {
-                    header("Referer", referer)
-                    MediaExtractor.deriveOrigin(referer)?.let { header("Origin", it) }
-                }
-                if (!cookie.isNullOrBlank()) header("Cookie", cookie)
-            }
-            .build()
-        client.newCall(req).execute().use { resp ->
+        MediaExtractor.executeWithHeaderFallback(
+            client = client,
+            url = url,
+            userAgent = userAgent,
+            referer = referer,
+            cookie = cookie
+        ).use { resp ->
             if (resp.code in setOf(401, 403)) {
                 throw HttpForbiddenException(resp.code, "Lỗi tải luồng âm thanh kèm theo (HTTP ${resp.code})")
             }
@@ -1328,21 +1469,14 @@ class MultiThreadDownloadEngine(
             return@coroutineScope false
         }
 
-        val req = Request.Builder()
-            .url(task.url)
-            .get()
-            .header("User-Agent", userAgent)
-            .header("Range", "bytes=$currentStart-${segment.endByte}")
-            .apply {
-                if (!task.referer.isNullOrBlank()) {
-                    header("Referer", task.referer)
-                    MediaExtractor.deriveOrigin(task.referer)?.let { header("Origin", it) }
-                }
-                if (!task.cookie.isNullOrBlank()) header("Cookie", task.cookie)
-            }
-            .build()
-
-        client.newCall(req).execute().use { resp ->
+        MediaExtractor.executeWithHeaderFallback(
+            client = client,
+            url = task.url,
+            userAgent = userAgent,
+            referer = task.referer,
+            cookie = task.cookie,
+            extraHeaders = mapOf("Range" to "bytes=$currentStart-${segment.endByte}")
+        ).use { resp ->
             if (resp.code == 200 && currentStart > 0L) {
                 return@coroutineScope false
             }
@@ -1604,20 +1738,13 @@ class MultiThreadDownloadEngine(
             return@coroutineScope
         }
 
-        val req = Request.Builder()
-            .url(task.url)
-            .get()
-            .header("User-Agent", userAgent)
-            .apply {
-                if (!task.referer.isNullOrBlank()) {
-                    header("Referer", task.referer)
-                    MediaExtractor.deriveOrigin(task.referer)?.let { header("Origin", it) }
-                }
-                if (!task.cookie.isNullOrBlank()) header("Cookie", task.cookie)
-            }
-            .build()
-
-        client.newCall(req).execute().use { resp ->
+        MediaExtractor.executeWithHeaderFallback(
+            client = client,
+            url = task.url,
+            userAgent = userAgent,
+            referer = task.referer,
+            cookie = task.cookie
+        ).use { resp ->
             if (resp.code in setOf(401, 403)) {
                 throw HttpForbiddenException(resp.code, "Máy chủ trả về mã lỗi HTTP ${resp.code}")
             }
@@ -1625,6 +1752,9 @@ class MultiThreadDownloadEngine(
                 throw IllegalStateException("Máy chủ trả về mã lỗi HTTP ${resp.code}")
             }
             val respMime = resp.header("Content-Type").orEmpty().lowercase()
+            if (respMime.contains("mpegurl")) {
+                throw DetectedHlsPlaylistException(resp.request.url.toString())
+            }
             if ((task.mimeType.startsWith("video/", true) || task.mimeType.startsWith("audio/", true)) &&
                 (respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json"))
             ) {
@@ -1647,9 +1777,17 @@ class MultiThreadDownloadEngine(
             RandomAccessFile(targetFile, "rw").use { raf ->
                 raf.setLength(0L)
                 body.byteStream().use { input ->
+                    var checkedHlsHeader = false
                     while (isActive) {
                         val read = input.read(buffer)
                         if (read == -1) break
+                        if (!checkedHlsHeader) {
+                            checkedHlsHeader = true
+                            val head = String(buffer, 0, minOf(read, 16), Charsets.UTF_8).trimStart()
+                            if (head.startsWith("#EXTM3U")) {
+                                throw DetectedHlsPlaylistException(resp.request.url.toString())
+                            }
+                        }
                         raf.write(buffer, 0, read)
                         written += read
                         onBytesWritten(written)

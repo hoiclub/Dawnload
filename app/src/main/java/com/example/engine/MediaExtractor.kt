@@ -101,7 +101,31 @@ object MediaExtractor {
         "ts", "m4s", "vtt", "srt", "ass", "bif"
     )
 
+    private val JUNK_MEDIA_MARKERS = listOf(
+        "/blank.mp4",
+        "/empty.mp4",
+        "/silent.mp4",
+        "/pixel.mp4",
+        "/sprite",
+        "preview_thumb",
+        "thumbnail_preview",
+        "thumb_preview",
+        "storyboards",
+        "/vast/",
+        "/preroll",
+        "/pre-roll"
+    )
+
     fun normalizeKeyUrl(url: String): String = stripQueryParams(url, RANGE_NOISE_PARAMS)
+
+    fun isLikelyJunkMediaUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        val cleanPath = lower.substringBefore('?').substringBefore('#')
+        if (cleanPath.endsWith("/init.mp4") || lower.contains("_init.mp4") || lower.contains("-init.mp4")) {
+            return true
+        }
+        return JUNK_MEDIA_MARKERS.any { lower.contains(it) }
+    }
 
     fun deriveOrigin(referer: String?): String? {
         if (referer.isNullOrBlank()) return null
@@ -113,6 +137,78 @@ object MediaExtractor {
             val portPart = if (uri.port != -1 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
             "$scheme://$host$portPart"
         }.getOrNull()
+    }
+
+    /**
+     * Executes a GET request for regular websites using progressive header fallback:
+     * 1) User-Agent + Referer + Cookie (without Origin — avoids 403 on CDNs rejecting unexpected Origin)
+     * 2) User-Agent + Referer + Origin + Cookie (for CORS-strict CDNs)
+     * 3) User-Agent + Cookie (without Referer/Origin — for CDNs blocking cross-site iframe referers)
+     */
+    fun executeWithHeaderFallback(
+        client: OkHttpClient,
+        url: String,
+        userAgent: String?,
+        referer: String?,
+        cookie: String?,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): okhttp3.Response {
+        val ua = userAgent?.takeIf { it.isNotBlank() } ?: LinkProbe.DEFAULT_USER_AGENT
+        val cleanRef = referer?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        val origin = deriveOrigin(cleanRef)
+
+        val modes = buildList {
+            add(Pair(cleanRef, null))
+            if (cleanRef != null && origin != null) add(Pair(cleanRef, origin))
+            if (cleanRef != null) add(Pair(null, null))
+        }
+
+        var lastResp: okhttp3.Response? = null
+        for ((ref, org) in modes) {
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", ua)
+                .header("Accept", "*/*")
+                .apply {
+                    if (ref != null) header("Referer", ref)
+                    if (org != null) header("Origin", org)
+                    cookie?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+                    extraHeaders.forEach { (k, v) -> header(k, v) }
+                }
+                .build()
+            val resp = client.newCall(req).execute()
+            if (resp.isSuccessful || resp.code == 206) {
+                lastResp?.close()
+                return resp
+            }
+            if (resp.code != 401 && resp.code != 403) {
+                lastResp?.close()
+                return resp
+            }
+            lastResp?.close()
+            lastResp = resp
+        }
+        return lastResp ?: error("Request failed")
+    }
+
+    /**
+     * When a player directly loads a quality-specific HLS media playlist (e.g. .../720p/index.m3u8
+     * or .../360/playlist.m3u8), suggests likely parent master playlist URLs to discover all qualities.
+     */
+    fun inferCandidateMasterHlsUrls(variantUrl: String): List<String> {
+        val qIdx = variantUrl.indexOf('?')
+        val query = if (qIdx != -1) variantUrl.substring(qIdx) else ""
+        val noQuery = if (qIdx != -1) variantUrl.substring(0, qIdx) else variantUrl
+        val qualitySegRegex = Regex("/(?:144|240|360|480|540|720|1080|1440|2160)p?/[^/]+\\.m3u8$", RegexOption.IGNORE_CASE)
+        if (!qualitySegRegex.containsMatchIn(noQuery)) return emptyList()
+        val parentDir = noQuery.replace(qualitySegRegex, "")
+        if (parentDir == noQuery || parentDir.length < 10) return emptyList()
+        return listOf(
+            "$parentDir/master.m3u8$query",
+            "$parentDir/playlist.m3u8$query",
+            "$parentDir/index.m3u8$query"
+        ).distinct().filter { it != variantUrl }
     }
 
     fun detectPlatform(url: String): MediaPlatform {
@@ -166,6 +262,7 @@ object MediaExtractor {
         val cleanPath = lower.substringBefore('?').substringBefore('#')
         val ext = cleanPath.substringAfterLast('.', "")
         if (ext in IGNORED_EXTENSIONS) return null
+        if (isLikelyJunkMediaUrl(requestUrl)) return null
         if (AdBlocker.isAdRequest(requestUrl, pageUrl)) return null
 
         val headerReferer = requestHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
@@ -226,7 +323,7 @@ object MediaExtractor {
                 url = requestUrl,
                 title = pageTitle.ifBlank { "${platform.labelVi} Video" },
                 qualityLabel = if (qualityGuess.second > 0) "${qualityGuess.first} (HLS)" else "HLS Stream",
-                resolutionHeight = if (qualityGuess.second > 0) qualityGuess.second else 720,
+                resolutionHeight = qualityGuess.second,
                 format = "MP4",
                 mimeType = "application/vnd.apple.mpegurl",
                 platform = if (platform == MediaPlatform.WEB) MediaPlatform.HLS else platform,
@@ -249,7 +346,7 @@ object MediaExtractor {
                 url = requestUrl,
                 title = pageTitle.ifBlank { "${platform.labelVi} Video" },
                 qualityLabel = "DASH Stream",
-                resolutionHeight = 720,
+                resolutionHeight = 0,
                 format = "MP4",
                 mimeType = "application/dash+xml",
                 platform = if (platform == MediaPlatform.WEB) MediaPlatform.DASH else platform,
@@ -417,38 +514,145 @@ object MediaExtractor {
 
     /**
      * Fetches and expands an HLS Master Playlist (.m3u8) into all resolution variants
-     * (2160p, 1440p, 1080p, 720p, 480p, 360p...) plus any dedicated audio tracks.
+     * (2160p, 1440p, 1080p, 720p, 480p, 360p, 240p...) plus any dedicated audio tracks.
+     * Also estimates duration & total byte size so options never show unknown/tiny manifest sizes.
      */
     suspend fun expandHlsMasterPlaylist(
         client: OkHttpClient,
         hlsItem: DetectedMediaItem
     ): List<DetectedMediaItem> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder()
-                .url(hlsItem.url)
-                .get()
-                .apply {
-                    hlsItem.userAgent?.takeIf { it.isNotBlank() }?.let { header("User-Agent", it) }
-                    hlsItem.referer?.takeIf { it.isNotBlank() }?.let { ref ->
-                        header("Referer", ref)
-                        deriveOrigin(ref)?.let { header("Origin", it) }
+            val (fetchedUrl, text) = executeWithHeaderFallback(
+                client = client,
+                url = hlsItem.url,
+                userAgent = hlsItem.userAgent,
+                referer = hlsItem.referer,
+                cookie = hlsItem.cookie
+            ).use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                if (!body.contains("#EXTM3U")) return@use null
+                resp.request.url.toString() to body
+            } ?: return@runCatching emptyList()
+
+            val baseUrl = URL(fetchedUrl)
+            if (!text.contains("#EXT-X-STREAM-INF")) {
+                // Player loaded a single quality media playlist; check if a parent master playlist exists first.
+                for (candidateMaster in inferCandidateMasterHlsUrls(fetchedUrl)) {
+                    val masterResult = runCatching {
+                        executeWithHeaderFallback(
+                            client = client,
+                            url = candidateMaster,
+                            userAgent = hlsItem.userAgent,
+                            referer = hlsItem.referer,
+                            cookie = hlsItem.cookie
+                        ).use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val body = resp.body?.string().orEmpty()
+                            if (body.contains("#EXTM3U") && body.contains("#EXT-X-STREAM-INF")) {
+                                URL(resp.request.url.toString()) to body
+                            } else null
+                        }
+                    }.getOrNull()
+                    if (masterResult != null) {
+                        val variants = parseHlsMasterVariants(
+                            text = masterResult.second,
+                            baseUrl = masterResult.first,
+                            hlsItem = hlsItem.copy(url = masterResult.first.toString(), contentLength = -1L, isEstimatedSize = false)
+                        )
+                        if (variants.isNotEmpty()) {
+                            return@runCatching enrichHlsVariantsWithDuration(client, variants, hlsItem)
+                        }
                     }
-                    hlsItem.cookie?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
                 }
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use emptyList()
-                val text = resp.body?.string().orEmpty()
-                if (!text.contains("#EXTM3U")) return@use emptyList()
-                val baseUrl = URL(resp.request.url.toString())
-                if (!text.contains("#EXT-X-STREAM-INF")) {
-                    val dur = parseHlsDurationSeconds(text)
-                    return@use if (dur > 0L) listOf(hlsItem.copy(durationSeconds = dur)) else emptyList()
-                }
-                val variants = parseHlsMasterVariants(text, baseUrl, hlsItem)
-                variants
+
+                val dur = parseHlsDurationSeconds(text).takeIf { it > 0L } ?: hlsItem.durationSeconds
+                val estBytes = estimateHlsMediaPlaylistSizeBytes(client, text, baseUrl, hlsItem)
+                val qualityGuess = guessQualityFromUrl(fetchedUrl, hlsItem.isAudioOnly)
+                return@runCatching listOf(
+                    hlsItem.copy(
+                        url = fetchedUrl,
+                        durationSeconds = dur,
+                        qualityLabel = if (qualityGuess.second > 0) qualityGuess.first else hlsItem.qualityLabel,
+                        resolutionHeight = if (qualityGuess.second > 0) qualityGuess.second else hlsItem.resolutionHeight,
+                        contentLength = if (estBytes > 0L) estBytes else -1L,
+                        isEstimatedSize = estBytes > 0L
+                    )
+                )
             }
+
+            val rawVariants = parseHlsMasterVariants(
+                text = text,
+                baseUrl = baseUrl,
+                hlsItem = hlsItem.copy(contentLength = -1L, isEstimatedSize = false)
+            )
+            enrichHlsVariantsWithDuration(client, rawVariants, hlsItem)
         }.getOrDefault(emptyList())
+    }
+
+    private fun enrichHlsVariantsWithDuration(
+        client: OkHttpClient,
+        variants: List<DetectedMediaItem>,
+        parentItem: DetectedMediaItem
+    ): List<DetectedMediaItem> {
+        if (variants.isEmpty()) return variants
+        var knownDur = parentItem.durationSeconds.takeIf { it > 0L } ?: -1L
+        if (knownDur <= 0L) {
+            val sampleVariant = variants.firstOrNull { !it.isAudioOnly } ?: variants.firstOrNull()
+            if (sampleVariant != null) {
+                knownDur = runCatching {
+                    executeWithHeaderFallback(
+                        client = client,
+                        url = sampleVariant.url,
+                        userAgent = sampleVariant.userAgent,
+                        referer = sampleVariant.referer,
+                        cookie = sampleVariant.cookie
+                    ).use { resp ->
+                        if (!resp.isSuccessful) -1L
+                        else parseHlsDurationSeconds(resp.body?.string().orEmpty())
+                    }
+                }.getOrDefault(-1L)
+            }
+        }
+        if (knownDur <= 0L) return variants
+        return variants.map { v ->
+            val estSize = if (v.bitrateBps > 0L) (v.bitrateBps * knownDur) / 8L else v.contentLength
+            v.copy(
+                durationSeconds = knownDur,
+                contentLength = if (estSize > 0L) estSize else -1L,
+                isEstimatedSize = estSize > 0L
+            )
+        }
+    }
+
+    private fun estimateHlsMediaPlaylistSizeBytes(
+        client: OkHttpClient,
+        playlistText: String,
+        baseUrl: URL,
+        hlsItem: DetectedMediaItem
+    ): Long {
+        val segUrls = playlistText.lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        if (segUrls.isEmpty()) return -1L
+        val sampleIndex = if (segUrls.size >= 3) 1 else 0
+        val sampleUrl = runCatching { URL(baseUrl, segUrls[sampleIndex]).toString() }.getOrNull() ?: return -1L
+        val sampleBytes = runCatching {
+            executeWithHeaderFallback(
+                client = client,
+                url = sampleUrl,
+                userAgent = hlsItem.userAgent,
+                referer = hlsItem.referer,
+                cookie = hlsItem.cookie,
+                extraHeaders = mapOf("Range" to "bytes=0-0")
+            ).use { resp ->
+                if (!resp.isSuccessful && resp.code != 206) return@use -1L
+                val fromRange = resp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                if (fromRange > 0L) fromRange
+                else resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1L } ?: -1L
+            }
+        }.getOrDefault(-1L)
+        return if (sampleBytes > 0L) sampleBytes * segUrls.size else -1L
     }
 
     internal fun parseHlsMasterVariants(
@@ -457,67 +661,100 @@ object MediaExtractor {
         hlsItem: DetectedMediaItem
     ): List<DetectedMediaItem> {
         val lines = text.lines()
-        val variants = mutableListOf<DetectedMediaItem>()
+        val videoVariants = mutableListOf<DetectedMediaItem>()
+        val audioByGroup = LinkedHashMap<String, DetectedMediaItem>()
+        val audioVariants = mutableListOf<DetectedMediaItem>()
         var pendingInfo: String? = null
-        var bestAudioTrack: DetectedMediaItem? = null
+        var defaultAudioTrack: DetectedMediaItem? = null
+
         for (line in lines) {
             val trimmed = line.trim()
             if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.contains("TYPE=AUDIO", true)) {
                 val uriMatch = Regex("URI=\"([^\"]+)\"").find(trimmed)?.groupValues?.getOrNull(1)
-                val nameMatch = Regex("NAME=\"([^\"]+)\"").find(trimmed)?.groupValues?.getOrNull(1)
+                val nameMatch = Regex("NAME=[\"']?([^\"',]+)[\"']?").find(trimmed)?.groupValues?.getOrNull(1)
+                val groupId = Regex("GROUP-ID=[\"']?([^\"',]+)[\"']?").find(trimmed)?.groupValues?.getOrNull(1)
+                val isDefault = trimmed.contains("DEFAULT=YES", true)
                 if (!uriMatch.isNullOrBlank()) {
-                    val audioUrl = URL(baseUrl, uriMatch).toString()
+                    val audioUrl = runCatching { URL(baseUrl, uriMatch).toString() }.getOrNull() ?: continue
                     val audioItem = hlsItem.copy(
                         url = audioUrl,
                         qualityLabel = if (!nameMatch.isNullOrBlank()) "Audio ($nameMatch)" else "Audio (HLS)",
                         resolutionHeight = 0,
                         format = "M4A",
                         mimeType = "application/vnd.apple.mpegurl",
+                        contentLength = -1L,
+                        isEstimatedSize = false,
                         isAudioOnly = true,
                         isHls = true,
                         isDash = false
                     )
-                    variants.add(audioItem)
-                    if (bestAudioTrack == null) bestAudioTrack = audioItem
+                    audioVariants.add(audioItem)
+                    if (!groupId.isNullOrBlank() && (isDefault || !audioByGroup.containsKey(groupId))) {
+                        audioByGroup[groupId] = audioItem
+                    }
+                    if (isDefault || defaultAudioTrack == null) {
+                        defaultAudioTrack = audioItem
+                    }
                 }
             } else if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
                 pendingInfo = trimmed
             } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && pendingInfo != null) {
-                val variantUrl = URL(baseUrl, trimmed).toString()
-                val resMatch = Regex("RESOLUTION=\\d+x(\\d+)").find(pendingInfo)
-                val height = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                val bwMatch = Regex("(?:AVERAGE-)?BANDWIDTH=(\\d+)").find(pendingInfo)
-                val bps = bwMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
-                val nameAttr = Regex("NAME=\"([^\"]+)\"").find(pendingInfo)?.groupValues?.getOrNull(1)
-                val kbps = if (bps > 0L) bps / 1000L else 0L
-                val label = when {
-                    !nameAttr.isNullOrBlank() -> nameAttr
-                    height >= 2160 -> "2160p 4K"
-                    height >= 1440 -> "1440p 2K"
-                    height >= 1080 -> "1080p FHD"
-                    height >= 720 -> "720p HD"
-                    height >= 480 -> "480p SD"
-                    height > 0 -> "${height}p"
-                    kbps > 0 -> "${kbps} kbps"
-                    else -> "HLS Stream"
-                }
-                val estSize = if (bps > 0L && hlsItem.durationSeconds > 0L) (bps * hlsItem.durationSeconds) / 8L else -1L
-                variants.add(
-                    hlsItem.copy(
-                        url = variantUrl,
-                        qualityLabel = label,
-                        resolutionHeight = height,
-                        bitrateBps = bps,
-                        contentLength = if (hlsItem.contentLength > 0L) hlsItem.contentLength else estSize,
-                        isEstimatedSize = hlsItem.contentLength <= 0L && estSize > 0L,
-                        isHls = true,
-                        isDash = false
+                val variantUrl = runCatching { URL(baseUrl, trimmed).toString() }.getOrNull()
+                if (variantUrl != null) {
+                    val resMatch = Regex("RESOLUTION=(\\d+)x(\\d+)").find(pendingInfo)
+                    val w = resMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    val h = resMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+                    // For portrait streams (e.g. 720x1280) use the smaller dimension as the standard quality label (720p)
+                    val height = when {
+                        w > 0 && h > 0 -> minOf(w, h)
+                        h > 0 -> h
+                        else -> guessQualityFromUrl(variantUrl, false).second
+                    }
+                    val bwMatch = Regex("(?:AVERAGE-)?BANDWIDTH=(\\d+)").find(pendingInfo)
+                    val bps = bwMatch?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
+                    val nameAttr = Regex("NAME=[\"']?([^\"',]+)[\"']?").find(pendingInfo)?.groupValues?.getOrNull(1)
+                    val audioGroupRef = Regex("AUDIO=[\"']?([^\"',]+)[\"']?").find(pendingInfo)?.groupValues?.getOrNull(1)
+                    val matchedAudio = audioGroupRef?.let { audioByGroup[it] } ?: defaultAudioTrack
+                    val kbps = if (bps > 0L) bps / 1000L else 0L
+                    val label = when {
+                        !nameAttr.isNullOrBlank() && Regex("\\d{3,4}p", RegexOption.IGNORE_CASE).containsMatchIn(nameAttr) -> nameAttr
+                        height >= 2160 -> "2160p 4K"
+                        height >= 1440 -> "1440p 2K"
+                        height >= 1080 -> "1080p FHD"
+                        height >= 720 -> "720p HD"
+                        height >= 480 -> "480p SD"
+                        height > 0 -> "${height}p"
+                        !nameAttr.isNullOrBlank() -> nameAttr
+                        kbps > 0 -> "${kbps} kbps"
+                        else -> "HLS Stream"
+                    }
+                    val estSize = if (bps > 0L && hlsItem.durationSeconds > 0L) (bps * hlsItem.durationSeconds) / 8L else -1L
+                    videoVariants.add(
+                        hlsItem.copy(
+                            url = variantUrl,
+                            qualityLabel = label,
+                            resolutionHeight = height,
+                            bitrateBps = bps,
+                            contentLength = estSize,
+                            isEstimatedSize = estSize > 0L,
+                            isHls = true,
+                            isDash = false,
+                            companionAudioUrl = matchedAudio?.url,
+                            companionAudioMime = matchedAudio?.mimeType,
+                            companionAudioUserAgent = if (matchedAudio != null) hlsItem.userAgent else null
+                        )
                     )
-                )
+                }
                 pendingInfo = null
             }
         }
-        return variants.sortedByDescending { it.resolutionHeight }
+
+        // Deduplicate identical heights cleanly (keep highest bandwidth per resolution height)
+        val dedupedVideos = videoVariants
+            .sortedWith(compareByDescending<DetectedMediaItem> { it.resolutionHeight }.thenByDescending { it.bitrateBps })
+            .distinctBy { if (it.resolutionHeight > 0) "h:${it.resolutionHeight}" else "u:${it.url}" }
+
+        return dedupedVideos + audioVariants.distinctBy { it.url }
     }
 
     /**
@@ -529,23 +766,21 @@ object MediaExtractor {
         dashItem: DetectedMediaItem
     ): List<DetectedMediaItem> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder()
-                .url(dashItem.url)
-                .get()
-                .apply {
-                    dashItem.userAgent?.takeIf { it.isNotBlank() }?.let { header("User-Agent", it) }
-                    dashItem.referer?.takeIf { it.isNotBlank() }?.let { ref ->
-                        header("Referer", ref)
-                        deriveOrigin(ref)?.let { header("Origin", it) }
-                    }
-                    dashItem.cookie?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
-                }
-                .build()
-            client.newCall(req).execute().use { resp ->
+            executeWithHeaderFallback(
+                client = client,
+                url = dashItem.url,
+                userAgent = dashItem.userAgent,
+                referer = dashItem.referer,
+                cookie = dashItem.cookie
+            ).use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
                 val xml = resp.body?.string().orEmpty()
                 if (!xml.contains("<MPD", ignoreCase = true)) return@use emptyList()
-                parseDashMpdXml(xml, URL(resp.request.url.toString()), dashItem)
+                parseDashMpdXml(
+                    xml = xml,
+                    baseUrl = URL(resp.request.url.toString()),
+                    dashItem = dashItem.copy(contentLength = -1L, isEstimatedSize = false)
+                )
             }
         }.getOrDefault(emptyList())
     }
@@ -684,31 +919,29 @@ object MediaExtractor {
     ): DetectedMediaItem = withContext(Dispatchers.IO) {
         if (item.isHls) {
             return@withContext runCatching {
-                val req = Request.Builder()
-                    .url(item.url)
-                    .get()
-                    .apply {
-                        item.userAgent?.takeIf { it.isNotBlank() }?.let { header("User-Agent", it) }
-                        item.referer?.takeIf { it.isNotBlank() }?.let { ref ->
-                            header("Referer", ref)
-                            deriveOrigin(ref)?.let { header("Origin", it) }
-                        }
-                        item.cookie?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
-                    }
-                    .build()
-                client.newCall(req).execute().use { resp ->
+                executeWithHeaderFallback(
+                    client = client,
+                    url = item.url,
+                    userAgent = item.userAgent,
+                    referer = item.referer,
+                    cookie = item.cookie
+                ).use { resp ->
                     if (!resp.isSuccessful) return@use item
                     val text = resp.body?.string().orEmpty()
+                    if (!text.contains("#EXTM3U")) return@use item
                     val dur = parseHlsDurationSeconds(text).takeIf { it > 0L } ?: item.durationSeconds
-                    val estSize = if (item.contentLength <= 0L && item.bitrateBps > 0L && dur > 0L) {
-                        (item.bitrateBps * dur) / 8L
-                    } else {
-                        item.contentLength
+                    val estSize = when {
+                        item.contentLength > 0L && !item.isEstimatedSize && item.contentLength > 100_000L -> item.contentLength
+                        item.bitrateBps > 0L && dur > 0L -> (item.bitrateBps * dur) / 8L
+                        !text.contains("#EXT-X-STREAM-INF") -> estimateHlsMediaPlaylistSizeBytes(
+                            client, text, URL(resp.request.url.toString()), item
+                        )
+                        else -> -1L
                     }
                     item.copy(
                         durationSeconds = dur,
                         contentLength = estSize,
-                        isEstimatedSize = item.contentLength <= 0L && estSize > 0L
+                        isEstimatedSize = estSize > 0L
                     )
                 }
             }.getOrDefault(item)
@@ -729,17 +962,26 @@ object MediaExtractor {
             val probedMime = probeResult.mimeType.lowercase(Locale.US)
             val discoveredHls = probedMime.contains("mpegurl")
             val discoveredDash = !discoveredHls && probedMime.contains("dash+xml")
+            if (discoveredHls || discoveredDash) {
+                // Never keep the tiny text manifest size (e.g. 500 bytes) as the video file size
+                return@withContext item.copy(
+                    contentLength = -1L,
+                    isEstimatedSize = false,
+                    mimeType = probeResult.mimeType.ifBlank { item.mimeType },
+                    isHls = discoveredHls,
+                    isDash = discoveredDash,
+                    qualityLabel = if (discoveredHls) "HLS Stream" else "DASH Stream"
+                )
+            }
+            if (probedMime.startsWith("text/") || probedMime.contains("html") ||
+                probedMime.contains("json") || probedMime.startsWith("image/")
+            ) {
+                return@withContext item
+            }
             item.copy(
                 contentLength = if (probeResult.contentLength > 0L) probeResult.contentLength else item.contentLength,
                 isEstimatedSize = if (probeResult.contentLength > 0L) false else item.isEstimatedSize,
-                mimeType = probeResult.mimeType.ifBlank { item.mimeType },
-                isHls = item.isHls || discoveredHls,
-                isDash = item.isDash || discoveredDash,
-                qualityLabel = when {
-                    discoveredHls -> "HLS Stream"
-                    discoveredDash -> "DASH Stream"
-                    else -> item.qualityLabel
-                }
+                mimeType = probeResult.mimeType.ifBlank { item.mimeType }
             )
         } else {
             item
@@ -828,15 +1070,16 @@ object MediaExtractor {
         }
         if (resPair != null) return resPair
         return when {
-            lower.contains("2160") || lower.contains("4k") -> "2160p 4K" to 2160
-            lower.contains("1440") || lower.contains("2k") -> "1440p 2K" to 1440
-            lower.contains("1080") || lower.contains("fhd") -> "1080p FHD" to 1080
-            lower.contains("720") || lower.contains("_hd") || lower.contains("/hd") -> "720p HD" to 720
-            lower.contains("540") -> "540p" to 540
-            lower.contains("480") || lower.contains("_sd") -> "480p SD" to 480
-            lower.contains("360") -> "360p" to 360
-            lower.contains("240") -> "240p" to 240
-            else -> "Gốc (HD)" to 720
+            Regex("(?:^|[_\\-/\\.])(?:2160p?|4k)(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "2160p 4K" to 2160
+            Regex("(?:^|[_\\-/\\.])(?:1440p?|2k)(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "1440p 2K" to 1440
+            Regex("(?:^|[_\\-/\\.])(?:1080p?|fhd)(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "1080p FHD" to 1080
+            Regex("(?:^|[_\\-/\\.])(?:720p?|hd)(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "720p HD" to 720
+            Regex("(?:^|[_\\-/\\.])540p?(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "540p" to 540
+            Regex("(?:^|[_\\-/\\.])(?:480p?|sd)(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "480p SD" to 480
+            Regex("(?:^|[_\\-/\\.])360p?(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "360p" to 360
+            Regex("(?:^|[_\\-/\\.])240p?(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "240p" to 240
+            Regex("(?:^|[_\\-/\\.])144p?(?:$|[_\\-/\\.\\?])").containsMatchIn(lower) -> "144p" to 144
+            else -> "Gốc / Auto" to 0
         }
     }
 

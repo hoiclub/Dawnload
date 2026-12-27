@@ -62,6 +62,9 @@ object WebMediaSnifferJs {
               if (/\.(ts|m4s|vtt|srt|ass|png|jpg|jpeg|webp|gif|svg|css|js|woff|woff2|ico|ttf|otf)$/.test(path)) return true;
               if (l.indexOf('doubleclick.net') !== -1 || l.indexOf('googlesyndication.com') !== -1 || l.indexOf('/pagead/') !== -1) return true;
               if (l.indexOf('preview') !== -1 && l.indexOf('thumbnail') !== -1) return true;
+              if (l.indexOf('/init.mp4') !== -1 || l.indexOf('_init.mp4') !== -1 || l.indexOf('-init.mp4') !== -1) return true;
+              if (l.indexOf('/blank.mp4') !== -1 || l.indexOf('/empty.mp4') !== -1 || l.indexOf('/silent.mp4') !== -1 || l.indexOf('/sprite') !== -1) return true;
+              if (l.indexOf('/vast/') !== -1 || l.indexOf('/preroll') !== -1 || l.indexOf('/pre-roll') !== -1) return true;
               return false;
             }
 
@@ -107,29 +110,88 @@ object WebMediaSnifferJs {
 
             function guessQuality(u) {
               var l = u.toLowerCase();
-              if (l.indexOf('2160') !== -1 || l.indexOf('4k') !== -1) return ['2160p 4K', 2160];
-              if (l.indexOf('1440') !== -1 || l.indexOf('2k') !== -1) return ['1440p 2K', 1440];
-              if (l.indexOf('1080') !== -1 || l.indexOf('fhd') !== -1) return ['1080p FHD', 1080];
-              if (l.indexOf('720') !== -1 || l.indexOf('_hd') !== -1 || l.indexOf('/hd.') !== -1) return ['720p HD', 720];
-              if (l.indexOf('540') !== -1) return ['540p', 540];
-              if (l.indexOf('480') !== -1 || l.indexOf('_sd') !== -1) return ['480p SD', 480];
-              if (l.indexOf('360') !== -1) return ['360p', 360];
-              if (l.indexOf('240') !== -1) return ['240p', 240];
-              return ['HD / Auto', 0];
+              if (/(?:^|[_\-\/\.])(?:2160p?|4k)(?:$|[_\-\/\.\?])/.test(l)) return ['2160p 4K', 2160];
+              if (/(?:^|[_\-\/\.])(?:1440p?|2k)(?:$|[_\-\/\.\?])/.test(l)) return ['1440p 2K', 1440];
+              if (/(?:^|[_\-\/\.])(?:1080p?|fhd)(?:$|[_\-\/\.\?])/.test(l)) return ['1080p FHD', 1080];
+              if (/(?:^|[_\-\/\.])(?:720p?|hd)(?:$|[_\-\/\.\?])/.test(l)) return ['720p HD', 720];
+              if (/(?:^|[_\-\/\.])540p?(?:$|[_\-\/\.\?])/.test(l)) return ['540p', 540];
+              if (/(?:^|[_\-\/\.])(?:480p?|sd)(?:$|[_\-\/\.\?])/.test(l)) return ['480p SD', 480];
+              if (/(?:^|[_\-\/\.])360p?(?:$|[_\-\/\.\?])/.test(l)) return ['360p', 360];
+              if (/(?:^|[_\-\/\.])240p?(?:$|[_\-\/\.\?])/.test(l)) return ['240p', 240];
+              if (/(?:^|[_\-\/\.])144p?(?:$|[_\-\/\.\?])/.test(l)) return ['144p', 144];
+              return ['Gốc / Auto', 0];
+            }
+
+            function parseLabelHeight(lbl, urlFallback) {
+              var s = (lbl || '').toString();
+              var m = s.match(/(\d{3,4})\s*p?/i);
+              if (m) {
+                var n = parseInt(m[1], 10);
+                if (n >= 144 && n <= 2160) return n;
+              }
+              return guessQuality(urlFallback || '')[1];
+            }
+
+            function formatQualityLabel(rawLabel, height) {
+              var clean = (rawLabel || '').toString().trim();
+              if (clean && /\d{3,4}p/i.test(clean)) return clean;
+              if (height >= 2160) return '2160p 4K';
+              if (height >= 1440) return '1440p 2K';
+              if (height >= 1080) return '1080p FHD';
+              if (height >= 720) return '720p HD';
+              if (height >= 480) return '480p SD';
+              if (height > 0) return height + 'p';
+              if (clean) return clean;
+              return 'Gốc / Auto';
+            }
+
+            function addFromSourceObj(srcObj, dur) {
+              if (!srcObj || typeof srcObj !== 'object') return;
+              var u = srcObj.file || srcObj.src || srcObj.url || '';
+              if (!u || typeof u !== 'string') return;
+              var lu = u.toLowerCase();
+              var rawType = (srcObj.type || srcObj.mime || '').toLowerCase();
+              var isHls = lu.indexOf('.m3u8') !== -1 || rawType.indexOf('mpegurl') !== -1 || rawType === 'hls';
+              var isDash = !isHls && (lu.indexOf('.mpd') !== -1 || rawType.indexOf('dash') !== -1);
+              var rawLbl = srcObj.label || srcObj.quality || srcObj.res || srcObj.size || '';
+              var h = parseInt(srcObj.height, 10) || parseLabelHeight(rawLbl, u);
+              var qLbl = isHls ? (h > 0 ? h + 'p (HLS)' : 'HLS Stream') : (isDash ? 'DASH Stream' : formatQualityLabel(rawLbl, h));
+              var mime = isHls ? 'application/vnd.apple.mpegurl' : (isDash ? 'application/dash+xml' : (rawType.indexOf('webm') !== -1 || lu.indexOf('.webm') !== -1 ? 'video/webm' : 'video/mp4'));
+              add(u, qLbl, h, mime, -1, false, pageTitle, dur || pageDuration, -1);
             }
 
             function scanDoc(doc) {
               if (!doc) return;
-              // 1. HTML5 <video> and <audio> + <source> tags
+              // 1. HTML5 <video> and <audio> + <source> + data-* attributes
               doc.querySelectorAll('video').forEach(function(v) {
                 var h = v.videoHeight || 0;
                 var q = h > 0 ? (h + 'p') : 'Video';
                 var vd = (isFinite(v.duration) && v.duration > 0) ? Math.round(v.duration) : pageDuration;
-                if (v.currentSrc) add(v.currentSrc, q, h, 'video/mp4', -1, false, pageTitle, vd, -1);
-                if (v.src) add(v.src, q, h, 'video/mp4', -1, false, pageTitle, vd, -1);
+                if (v.currentSrc) {
+                  var cvq = guessQuality(v.currentSrc);
+                  var ch = cvq[1] > 0 ? cvq[1] : h;
+                  add(v.currentSrc, ch > 0 ? formatQualityLabel('', ch) : q, ch, v.currentSrc.toLowerCase().indexOf('.m3u8') !== -1 ? 'application/vnd.apple.mpegurl' : 'video/mp4', -1, false, pageTitle, vd, -1);
+                }
+                if (v.src) {
+                  var svq = guessQuality(v.src);
+                  var sh = svq[1] > 0 ? svq[1] : h;
+                  add(v.src, sh > 0 ? formatQualityLabel('', sh) : q, sh, v.src.toLowerCase().indexOf('.m3u8') !== -1 ? 'application/vnd.apple.mpegurl' : 'video/mp4', -1, false, pageTitle, vd, -1);
+                }
+                ['data-src', 'data-video-url', 'data-hls', 'data-file'].forEach(function(attr) {
+                  var dv = v.getAttribute(attr);
+                  if (dv) addFromSourceObj({ url: dv, type: attr === 'data-hls' ? 'hls' : '' }, vd);
+                });
+                var dataSources = v.getAttribute('data-sources');
+                if (dataSources && dataSources.charAt(0) === '[') {
+                  try {
+                    JSON.parse(dataSources).forEach(function(item) { addFromSourceObj(item, vd); });
+                  } catch (e) {}
+                }
                 v.querySelectorAll('source').forEach(function(s) {
-                  var sq = s.getAttribute('label') || s.getAttribute('size') || s.getAttribute('res') || q;
-                  add(s.src, sq, parseInt(sq, 10) || h, s.type || 'video/mp4', -1, false, pageTitle, vd, -1);
+                  var sq = s.getAttribute('label') || s.getAttribute('size') || s.getAttribute('res') || s.getAttribute('data-res') || s.getAttribute('data-quality') || s.getAttribute('title') || q;
+                  var sUrl = s.src || s.getAttribute('src') || s.getAttribute('data-src') || '';
+                  var sh = parseLabelHeight(sq, sUrl) || h;
+                  add(sUrl, formatQualityLabel(sq, sh), sh, s.type || 'video/mp4', -1, false, pageTitle, vd, -1);
                 });
               });
               doc.querySelectorAll('audio').forEach(function(a) {
@@ -170,10 +232,43 @@ object WebMediaSnifferJs {
 
             scanDoc(document);
 
+            // Attempt live JS player APIs (JW Player, Video.js)
+            try {
+              if (typeof window.jwplayer === 'function') {
+                var jw = window.jwplayer();
+                if (jw && typeof jw.getPlaylist === 'function') {
+                  var pl = jw.getPlaylist() || [];
+                  pl.forEach(function(item) {
+                    var srcs = item.allSources || item.sources || [];
+                    srcs.forEach(function(s) { addFromSourceObj(s, item.duration || pageDuration); });
+                    if (item.file) addFromSourceObj({ file: item.file, label: '' }, item.duration || pageDuration);
+                  });
+                }
+              }
+            } catch (e) {}
+
+            try {
+              if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+                (window.videojs.getAllPlayers() || []).forEach(function(p) {
+                  var dur = (typeof p.duration === 'function' && isFinite(p.duration()) && p.duration() > 0) ? Math.round(p.duration()) : pageDuration;
+                  var srcs = (typeof p.currentSources === 'function' ? p.currentSources() : []) || [];
+                  srcs.forEach(function(s) { addFromSourceObj(s, dur); });
+                  if (typeof p.currentSrc === 'function' && p.currentSrc()) {
+                    addFromSourceObj({ src: p.currentSrc() }, dur);
+                  }
+                });
+              }
+            } catch (e) {}
+
             // Attempt same-origin iframe DOM scanning
             document.querySelectorAll('iframe').forEach(function(fr) {
               try {
                 if (fr.contentDocument) scanDoc(fr.contentDocument);
+                if (fr.contentWindow && fr.contentWindow.__dlCapturedMedia) {
+                  fr.contentWindow.__dlCapturedMedia.forEach(function(item) {
+                    add(item.url, item.quality, item.height, item.mime, item.size, item.isAudio, item.title || pageTitle, item.duration || pageDuration, item.bitrate || -1);
+                  });
+                }
               } catch (e) {}
             });
 
@@ -203,15 +298,17 @@ object WebMediaSnifferJs {
                   (lu.indexOf('video') !== -1 || lu.indexOf('mp4') !== -1 || lu.indexOf('m3u8') !== -1 || lu.indexOf('mpd') !== -1);
                 var isGv = lu.indexOf('googlevideo.com/videoplayback') !== -1;
                 if (isHls) {
-                  add(u, 'HLS Stream', 720, 'application/vnd.apple.mpegurl', -1, false, pageTitle, pageDuration, -1);
+                  var hq = guessQuality(u);
+                  add(u, hq[1] > 0 ? (hq[0] + ' (HLS)') : 'HLS Stream', hq[1], 'application/vnd.apple.mpegurl', -1, false, pageTitle, pageDuration, -1);
                 } else if (isDash) {
-                  add(u, 'DASH Stream', 720, 'application/dash+xml', -1, false, pageTitle, pageDuration, -1);
+                  add(u, 'DASH Stream', 0, 'application/dash+xml', -1, false, pageTitle, pageDuration, -1);
                 } else if (isAudioFile) {
                   add(u, 'Audio', 0, 'audio/mpeg', e.transferSize > 50000 ? e.transferSize : -1, true, pageTitle, pageDuration, -1);
                 } else if (isVideoFile || isSocialCdn || isGv) {
                   var q = guessQuality(u);
                   var isAud = lu.indexOf('mime=audio') !== -1 || lu.indexOf('audio_') !== -1;
-                  add(u, isAud ? 'Audio' : q[0], isAud ? 0 : q[1], isAud ? 'audio/mp4' : 'video/mp4', e.transferSize > 200000 ? e.transferSize : -1, isAud, pageTitle, pageDuration, -1);
+                  if (e.transferSize > 0 && e.transferSize < 80000 && !isAud) continue;
+                  add(u, isAud ? 'Audio' : q[0], isAud ? 0 : q[1], isAud ? 'audio/mp4' : 'video/mp4', e.transferSize > 100000 ? e.transferSize : -1, isAud, pageTitle, pageDuration, -1);
                 }
               }
             }
@@ -354,20 +451,52 @@ object WebMediaSnifferJs {
                 }
               }
 
-              // Generic JW Player / Video.js / Vimeo / HLS / DASH / MP4 URLs inside inline scripts
+              // Generic JW Player / Video.js / Plyr / KVS / HLS / DASH / MP4 URLs & labeled quality arrays inside inline scripts
               if (txt.indexOf('.m3u8') !== -1 || txt.indexOf('.mpd') !== -1 ||
                   txt.indexOf('hls_url') !== -1 || txt.indexOf('dash_url') !== -1 ||
-                  txt.indexOf('fallback_url') !== -1 || txt.indexOf('video_url') !== -1) {
+                  txt.indexOf('fallback_url') !== -1 || txt.indexOf('video_url') !== -1 ||
+                  txt.indexOf('video_alt_url') !== -1 || txt.indexOf('sources') !== -1 ||
+                  txt.indexOf('.mp4') !== -1) {
+                // First pass: extract labeled source objects like { file: "...mp4", label: "720p" }
+                var objRx = /["']?(?:file|src|url)["']?\s*:\s*["'](https?:[^"']+\.(?:m3u8|mpd|mp4|webm)[^"']*)["'][^}]{0,220}?["']?(?:label|res|quality|size|height)["']?\s*:\s*["']?([^"',}\s]+)/gi;
+                var om;
+                var oCount = 0;
+                while ((om = objRx.exec(txt)) !== null && oCount < 24) {
+                  addFromSourceObj({ url: om[1], label: om[2] }, pageDuration);
+                  oCount++;
+                }
+                var objRxRev = /["']?(?:label|res|quality|size|height)["']?\s*:\s*["']?([^"',}\s]+)["']?[^}]{0,220}?["']?(?:file|src|url)["']?\s*:\s*["'](https?:[^"']+\.(?:m3u8|mpd|mp4|webm)[^"']*)["']/gi;
+                while ((om = objRxRev.exec(txt)) !== null && oCount < 40) {
+                  addFromSourceObj({ url: om[2], label: om[1] }, pageDuration);
+                  oCount++;
+                }
+
+                // Second pass: capture KVS/tube-style video_url_hd / video_alt_url fields
+                var namedRx = /["']?(video_url|video_alt_url\d*|video_url_hd|hls_url|dash_url)["']?\s*[:=]\s*["'](https?:[^"']+)["']/gi;
+                var nm;
+                while ((nm = namedRx.exec(txt)) !== null) {
+                  var nKey = nm[1].toLowerCase();
+                  var nUrl = unescapeJsonUrl(nm[2]);
+                  var nIsHls = nUrl.toLowerCase().indexOf('.m3u8') !== -1 || nKey === 'hls_url';
+                  var nIsDash = !nIsHls && (nUrl.toLowerCase().indexOf('.mpd') !== -1 || nKey === 'dash_url');
+                  if (nIsHls || nIsDash || nUrl.toLowerCase().indexOf('.mp4') !== -1 || nUrl.toLowerCase().indexOf('.webm') !== -1) {
+                    var nLbl = nKey.indexOf('hd') !== -1 ? '720p HD' : '';
+                    addFromSourceObj({ url: nUrl, label: nLbl, type: nIsHls ? 'hls' : (nIsDash ? 'dash' : '') }, pageDuration);
+                  }
+                }
+
+                // Third pass: raw HLS/DASH/MP4/WebM URLs inside inline scripts
                 var genRx = /https?:(?:\\\/|\/){2}[^\s"'<>\\)]*?\.(?:m3u8|mpd|mp4|webm)(?:\?[^\s"'<>\\)]*)?/gi;
                 var gm;
                 var gCount = 0;
-                while ((gm = genRx.exec(txt)) !== null && gCount < 16) {
+                while ((gm = genRx.exec(txt)) !== null && gCount < 40) {
                   var gu = unescapeJsonUrl(gm[0]);
                   var gl = gu.toLowerCase();
                   if (gl.indexOf('.m3u8') !== -1) {
-                    add(gu, 'HLS Stream', 720, 'application/vnd.apple.mpegurl', -1, false, pageTitle, pageDuration, -1);
+                    var hq2 = guessQuality(gu);
+                    add(gu, hq2[1] > 0 ? (hq2[0] + ' (HLS)') : 'HLS Stream', hq2[1], 'application/vnd.apple.mpegurl', -1, false, pageTitle, pageDuration, -1);
                   } else if (gl.indexOf('.mpd') !== -1) {
-                    add(gu, 'DASH Stream', 720, 'application/dash+xml', -1, false, pageTitle, pageDuration, -1);
+                    add(gu, 'DASH Stream', 0, 'application/dash+xml', -1, false, pageTitle, pageDuration, -1);
                   } else {
                     var gq = guessQuality(gu);
                     add(gu, gq[0], gq[1], gl.indexOf('.webm') !== -1 ? 'video/webm' : 'video/mp4', -1, false, pageTitle, pageDuration, -1);
@@ -429,40 +558,47 @@ object WebMediaSnifferJs {
 
             function guessQ(u) {
               var l = u.toLowerCase();
-              if (l.indexOf('2160') !== -1 || l.indexOf('4k') !== -1) return ['2160p 4K', 2160];
-              if (l.indexOf('1440') !== -1) return ['1440p 2K', 1440];
-              if (l.indexOf('1080') !== -1 || l.indexOf('fhd') !== -1) return ['1080p FHD', 1080];
-              if (l.indexOf('720') !== -1 || l.indexOf('_hd') !== -1) return ['720p HD', 720];
-              if (l.indexOf('540') !== -1) return ['540p', 540];
-              if (l.indexOf('480') !== -1 || l.indexOf('_sd') !== -1) return ['480p SD', 480];
-              if (l.indexOf('360') !== -1) return ['360p', 360];
-              return ['HD / Auto', 0];
+              if (/(?:^|[_\-\/\.])(?:2160p?|4k)(?:$|[_\-\/\.\?])/.test(l)) return ['2160p 4K', 2160];
+              if (/(?:^|[_\-\/\.])(?:1440p?|2k)(?:$|[_\-\/\.\?])/.test(l)) return ['1440p 2K', 1440];
+              if (/(?:^|[_\-\/\.])(?:1080p?|fhd)(?:$|[_\-\/\.\?])/.test(l)) return ['1080p FHD', 1080];
+              if (/(?:^|[_\-\/\.])(?:720p?|hd)(?:$|[_\-\/\.\?])/.test(l)) return ['720p HD', 720];
+              if (/(?:^|[_\-\/\.])540p?(?:$|[_\-\/\.\?])/.test(l)) return ['540p', 540];
+              if (/(?:^|[_\-\/\.])(?:480p?|sd)(?:$|[_\-\/\.\?])/.test(l)) return ['480p SD', 480];
+              if (/(?:^|[_\-\/\.])360p?(?:$|[_\-\/\.\?])/.test(l)) return ['360p', 360];
+              if (/(?:^|[_\-\/\.])240p?(?:$|[_\-\/\.\?])/.test(l)) return ['240p', 240];
+              if (/(?:^|[_\-\/\.])144p?(?:$|[_\-\/\.\?])/.test(l)) return ['144p', 144];
+              return ['Gốc / Auto', 0];
             }
 
-            function inspectNetworkResponse(reqUrl, contentType, textGetter) {
+            function inspectNetworkResponse(reqUrl, contentType, contentLengthHeader, textGetter) {
               try {
                 var u = (reqUrl || '').toString();
                 if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
                 var lu = u.toLowerCase();
                 var ct = (contentType || '').toLowerCase();
+                var clen = parseInt(contentLengthHeader || '', 10);
                 var pageTitle = (document.title || '').trim();
 
                 // 1. Direct media or manifest detected by Content-Type header (works even for extensionless URLs!)
                 if (ct.indexOf('mpegurl') !== -1 || lu.indexOf('.m3u8') !== -1) {
-                  recordHookMedia([{ url: u, quality: 'HLS Stream', height: 720, mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  var hq = guessQ(u);
+                  recordHookMedia([{ url: u, quality: hq[1] > 0 ? (hq[0] + ' (HLS)') : 'HLS Stream', height: hq[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
                   return;
                 }
                 if (ct.indexOf('dash+xml') !== -1 || lu.indexOf('.mpd') !== -1) {
-                  recordHookMedia([{ url: u, quality: 'DASH Stream', height: 720, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
                   return;
                 }
                 if (ct.indexOf('video/') === 0 && lu.indexOf('ump=1') === -1 && lu.indexOf('sabr=1') === -1) {
+                  // Ignore tiny blank/ad/tracking video clips (< 80 KB)
+                  if (isFinite(clen) && clen > 0 && clen < 80000) return;
                   var vq = guessQ(u);
-                  recordHookMedia([{ url: u, quality: vq[0], height: vq[1], mime: ct.split(';')[0], size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: vq[0], height: vq[1], mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
                   return;
                 }
                 if (ct.indexOf('audio/') === 0 && lu.indexOf('ump=1') === -1 && lu.indexOf('sabr=1') === -1) {
-                  recordHookMedia([{ url: u, quality: 'Audio', height: 0, mime: ct.split(';')[0], size: -1, isAudio: true, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  if (isFinite(clen) && clen > 0 && clen < 30000) return;
+                  recordHookMedia([{ url: u, quality: 'Audio', height: 0, mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: true, title: pageTitle, duration: -1, bitrate: -1 }]);
                   return;
                 }
 
@@ -602,8 +738,9 @@ object WebMediaSnifferJs {
                 promise.then(function(resp) {
                   try {
                     var ct = resp.headers ? (resp.headers.get('content-type') || '') : '';
+                    var cl = resp.headers ? (resp.headers.get('content-length') || '') : '';
                     var finalUrl = resp.url || reqUrl;
-                    inspectNetworkResponse(finalUrl, ct, function(cb) {
+                    inspectNetworkResponse(finalUrl, ct, cl, function(cb) {
                       try { resp.clone().text().then(cb).catch(function(){}); } catch (e) {}
                     });
                   } catch (e) {}
@@ -623,8 +760,9 @@ object WebMediaSnifferJs {
               xhr.addEventListener('load', function() {
                 try {
                   var ct = xhr.getResponseHeader('content-type') || '';
+                  var cl = xhr.getResponseHeader('content-length') || '';
                   var finalUrl = xhr.responseURL || xhr.__dlUrl || '';
-                  inspectNetworkResponse(finalUrl, ct, function(cb) {
+                  inspectNetworkResponse(finalUrl, ct, cl, function(cb) {
                     try {
                       if (!xhr.responseType || xhr.responseType === '' || xhr.responseType === 'text') {
                         cb(xhr.responseText || '');
