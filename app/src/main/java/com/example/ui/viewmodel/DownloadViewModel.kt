@@ -18,12 +18,18 @@ import com.example.engine.MediaExtractor
 import com.example.engine.MediaPlatform
 import com.example.engine.RefreshLinkOutcome
 import com.example.engine.YouTubeExtractor
+import com.example.BuildConfig
 import com.example.ui.theme.AppLanguage
 import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.stringsForLanguage
+import com.example.update.AppUpdateInfo
+import com.example.update.AppUpdater
+import com.example.update.InstallLaunchResult
+import com.example.update.UpdateState
 import com.example.util.Formatters
 import com.example.util.UrlExtractor
 import kotlinx.coroutines.Job
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -132,6 +138,11 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     private val _browserRecaptureTask = MutableStateFlow<DownloadEntity?>(null)
     val browserRecaptureTask: StateFlow<DownloadEntity?> = _browserRecaptureTask.asStateFlow()
+
+    private val appUpdater = AppUpdater()
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+    private var updateJob: Job? = null
 
     private var probeJob: Job? = null
     private var youtubeExtractJob: Job? = null
@@ -918,5 +929,60 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun setLanguage(language: AppLanguage) {
         viewModelScope.launch { settingsRepository.setLanguage(language) }
+    }
+
+    fun checkForAppUpdate() {
+        val str = stringsForLanguage(settings.value.language)
+        if (_updateState.value is UpdateState.Checking || _updateState.value is UpdateState.Downloading) return
+        updateJob?.cancel()
+        _updateState.value = UpdateState.Checking
+        updateJob = viewModelScope.launch {
+            val result = appUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            _updateState.value = result
+            if (result is UpdateState.UpToDate) {
+                _snackbarMessage.value = "${str.upToDateMsg} (v${result.currentVersion})"
+            }
+        }
+    }
+
+    fun downloadAppUpdate(info: AppUpdateInfo) {
+        updateJob?.cancel()
+        _updateState.value = UpdateState.Downloading(info, 0L, info.apkSizeBytes)
+        updateJob = viewModelScope.launch {
+            val result = appUpdater.downloadApk(
+                context = app,
+                info = info,
+                onProgress = { downloaded, total ->
+                    _updateState.value = UpdateState.Downloading(info, downloaded, total)
+                }
+            )
+            result.onSuccess { apkFile ->
+                _updateState.value = UpdateState.ReadyToInstall(info, apkFile)
+                installUpdateApk(apkFile)
+            }.onFailure { err ->
+                val str = stringsForLanguage(settings.value.language)
+                _updateState.value = UpdateState.Error("${str.updateErrorPrefix} ${err.localizedMessage ?: "Error"}")
+            }
+        }
+    }
+
+    fun installUpdateApk(apkFile: File) {
+        val str = stringsForLanguage(settings.value.language)
+        when (AppUpdater.launchApkInstaller(app, apkFile)) {
+            InstallLaunchResult.LAUNCHED -> Unit
+            InstallLaunchResult.PERMISSION_REQUIRED -> {
+                _snackbarMessage.value = str.installPermissionNeededMsg
+            }
+            InstallLaunchResult.FAILED -> {
+                _snackbarMessage.value = "${str.updateErrorPrefix} APK"
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_updateState.value is UpdateState.Downloading) {
+            updateJob?.cancel()
+        }
+        _updateState.value = UpdateState.Idle
     }
 }

@@ -220,7 +220,30 @@ data class AppStrings(
     val msgLinkRefreshedResumed: String,
     val msgLinkRefreshNeedManual: String,
     val msgLinkReplacedResumed: String,
-    val msgLinkReplaceFailed: String
+    val msgLinkReplaceFailed: String,
+    // App Updates (GitHub Releases)
+    val updateSectionTitle: String,
+    val currentVersionPrefix: String,
+    val updateSourceLabel: String,
+    val checkForUpdateBtn: String,
+    val checkingUpdate: String,
+    val upToDateMsg: String,
+    val updateAvailableTitle: String,
+    val newVersionLabel: String,
+    val releaseNotesLabel: String,
+    val noReleaseNotes: String,
+    val downloadAndInstallBtn: String,
+    val downloadingUpdate: String,
+    val readyToInstallTitle: String,
+    val readyToInstallMsg: String,
+    val installNowBtn: String,
+    val installPermissionNeededMsg: String,
+    val noReleaseYetTitle: String,
+    val noReleaseYetMsg: String,
+    val openReleasesPageBtn: String,
+    val updateErrorTitle: String,
+    val updateErrorPrefix: String,
+    val retryBtn: String
 )
 
 val ViAppStrings = AppStrings(
@@ -422,7 +445,29 @@ val ViAppStrings = AppStrings(
     msgLinkRefreshedResumed = "Đã làm mới link, đang tiếp tục tải",
     msgLinkRefreshNeedManual = "Không tự làm mới được link — hãy thay thế link mới hoặc mở lại trang gốc",
     msgLinkReplacedResumed = "Đã thay thế link mới, đang tải lại",
-    msgLinkReplaceFailed = "Không thể cập nhật link mới"
+    msgLinkReplaceFailed = "Không thể cập nhật link mới",
+    updateSectionTitle = "Cập nhật ứng dụng",
+    currentVersionPrefix = "Phiên bản hiện tại:",
+    updateSourceLabel = "Nguồn cập nhật: GitHub Releases (hoiclub/Dawnload)",
+    checkForUpdateBtn = "Kiểm tra cập nhật",
+    checkingUpdate = "Đang kiểm tra phiên bản mới...",
+    upToDateMsg = "Bạn đang dùng phiên bản mới nhất",
+    updateAvailableTitle = "Có bản cập nhật mới",
+    newVersionLabel = "Phiên bản mới",
+    releaseNotesLabel = "Nội dung thay đổi",
+    noReleaseNotes = "Không có ghi chú phát hành.",
+    downloadAndInstallBtn = "Tải & Cài đặt",
+    downloadingUpdate = "Đang tải bản cập nhật...",
+    readyToInstallTitle = "Sẵn sàng cài đặt",
+    readyToInstallMsg = "Đã tải xong tệp APK mới. Bấm Cài đặt ngay để nâng cấp ứng dụng.",
+    installNowBtn = "Cài đặt ngay",
+    installPermissionNeededMsg = "Hãy bật quyền 'Cài đặt ứng dụng không xác định' cho Download rồi bấm Cài đặt ngay.",
+    noReleaseYetTitle = "Chưa có bản phát hành trên GitHub",
+    noReleaseYetMsg = "Kho hoiclub/Dawnload chưa có Release kèm tệp APK nào. Hãy tạo Tag/Release mới trên GitHub để ứng dụng tự phát hiện bản cập nhật.",
+    openReleasesPageBtn = "Mở trang Releases",
+    updateErrorTitle = "Không thể kiểm tra cập nhật",
+    updateErrorPrefix = "Lỗi cập nhật:",
+    retryBtn = "Thử lại"
 )
 
 val EnAppStrings = AppStrings(
@@ -624,7 +669,29 @@ val EnAppStrings = AppStrings(
     msgLinkRefreshedResumed = "Link refreshed, resuming download",
     msgLinkRefreshNeedManual = "Could not auto-refresh link — replace the URL or open source page",
     msgLinkReplacedResumed = "Link replaced, resuming download",
-    msgLinkReplaceFailed = "Failed to replace download link"
+    msgLinkReplaceFailed = "Failed to replace download link",
+    updateSectionTitle = "App Updates",
+    currentVersionPrefix = "Current version:",
+    updateSourceLabel = "Source: GitHub Releases (hoiclub/Dawnload)",
+    checkForUpdateBtn = "Check for Updates",
+    checkingUpdate = "Checking for new version...",
+    upToDateMsg = "You are on the latest version",
+    updateAvailableTitle = "Update Available",
+    newVersionLabel = "New version",
+    releaseNotesLabel = "Release notes",
+    noReleaseNotes = "No release notes provided.",
+    downloadAndInstallBtn = "Download & Install",
+    downloadingUpdate = "Downloading update...",
+    readyToInstallTitle = "Ready to Install",
+    readyToInstallMsg = "The new APK has been downloaded. Tap Install Now to upgrade.",
+    installNowBtn = "Install Now",
+    installPermissionNeededMsg = "Allow 'Install unknown apps' for Download, then tap Install Now.",
+    noReleaseYetTitle = "No Release Published Yet",
+    noReleaseYetMsg = "hoiclub/Dawnload has no GitHub Release with an APK yet. Create a tag or release on GitHub so the app can auto-detect updates.",
+    openReleasesPageBtn = "Open Releases Page",
+    updateErrorTitle = "Update Check Failed",
+    updateErrorPrefix = "Update error:",
+    retryBtn = "Retry"
 )
 
 fun stringsForLanguage(language: AppLanguage): AppStrings = when (language) {

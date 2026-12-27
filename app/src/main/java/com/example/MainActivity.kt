@@ -161,6 +161,7 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
     val isExtractingMedia by viewModel.isExtractingMedia.collectAsStateWithLifecycle()
     val replaceLinkTask by viewModel.replaceLinkTargetTask.collectAsStateWithLifecycle()
     val browserRecaptureTask by viewModel.browserRecaptureTask.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -446,6 +447,8 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                         ) {
                             SettingsScreen(
                                 settings = uiState.settings,
+                                updateState = updateState,
+                                onCheckForUpdate = viewModel::checkForAppUpdate,
                                 onDefaultThreadsChange = viewModel::setDefaultThreads,
                                 onMaxConcurrentChange = viewModel::setMaxConcurrentDownloads,
                                 onAutoCatchClipboardChange = viewModel::setAutoCatchClipboard,
@@ -461,6 +464,15 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
             }
         }
     }
+
+    com.example.ui.components.UpdateDialog(
+        state = updateState,
+        onStartDownload = viewModel::downloadAppUpdate,
+        onInstallApk = viewModel::installUpdateApk,
+        onOpenReleasesPage = { url -> com.example.update.AppUpdater.openReleasesPage(context, url) },
+        onRetryCheck = viewModel::checkForAppUpdate,
+        onDismiss = viewModel::dismissUpdateDialog
+    )
 
     incomingPrompt?.let { prompt ->
         IncomingLinkChooserSheet(

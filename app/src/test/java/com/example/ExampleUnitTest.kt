@@ -332,4 +332,18 @@ class ExampleUnitTest {
         assertTrue(v1080.contentLength > 0L)
         assertTrue(parsed.any { it.isAudioOnly && it.url == "https://v.redd.it/abc/DASH_audio.mp4" })
     }
+
+    @Test
+    fun `app updater version comparison and apk name sanitization`() {
+        assertEquals("1.2.3", com.example.update.AppUpdater.normalizeVersion("v1.2.3"))
+        assertEquals("2.0", com.example.update.AppUpdater.normalizeVersion("V2.0"))
+        assertTrue(com.example.update.AppUpdater.isNewerVersion("v1.1", "1.0"))
+        assertTrue(com.example.update.AppUpdater.isNewerVersion("v1.10", "1.2"))
+        assertTrue(com.example.update.AppUpdater.isNewerVersion("1.0.1", "1.0"))
+        assertFalse(com.example.update.AppUpdater.isNewerVersion("v1.0", "1.0"))
+        assertFalse(com.example.update.AppUpdater.isNewerVersion("v0.9.9", "1.0"))
+        assertEquals(0, com.example.update.AppUpdater.compareVersions("v1.0.0", "1.0"))
+        assertEquals("Download-v1.1.apk", com.example.update.AppUpdater.sanitizeApkFileName("Download-v1.1.apk"))
+        assertEquals("my_app_v2.apk", com.example.update.AppUpdater.sanitizeApkFileName("my app/v2"))
+    }
 }

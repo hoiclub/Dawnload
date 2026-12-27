@@ -32,8 +32,10 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -62,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.BuildConfig
 import com.example.data.preferences.UserSettings
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.AppLanguage
@@ -69,6 +72,8 @@ import com.example.ui.theme.EmeraldSpeedBright
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.theme.ThemeMode
+import com.example.update.AppUpdater
+import com.example.update.UpdateState
 import com.example.util.BatteryOptimizationHelper
 import kotlin.math.roundToInt
 
@@ -76,6 +81,8 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     settings: UserSettings,
+    updateState: UpdateState = UpdateState.Idle,
+    onCheckForUpdate: () -> Unit = {},
     onDefaultThreadsChange: (Int) -> Unit,
     onMaxConcurrentChange: (Int) -> Unit,
     onAutoCatchClipboardChange: (Boolean) -> Unit,
@@ -392,6 +399,91 @@ fun SettingsScreen(
                         Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = EmeraldSpeedBright)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(strings.batteryExemptedBtn)
+                    }
+                }
+            }
+        }
+
+        // App Updates (GitHub Releases) Card
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_update_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(strings.updateSectionTitle, style = MaterialTheme.typography.titleMedium)
+                }
+
+                Text(
+                    text = "${strings.currentVersionPrefix} v${BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    fontWeight = FontWeight.Medium
+                )
+
+                Text(
+                    text = when (updateState) {
+                        is UpdateState.UpToDate -> "${strings.upToDateMsg} (v${updateState.currentVersion})"
+                        is UpdateState.Checking -> strings.checkingUpdate
+                        else -> strings.updateSourceLabel
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (updateState is UpdateState.UpToDate) {
+                        EmeraldSpeedBright
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onCheckForUpdate,
+                        enabled = updateState !is UpdateState.Checking && updateState !is UpdateState.Downloading,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("settings_check_update_button")
+                    ) {
+                        if (updateState is UpdateState.Checking) {
+                            CircularProgressIndicator(
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.width(18.dp).height(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(strings.checkingUpdate)
+                        } else {
+                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(strings.checkForUpdateBtn)
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { AppUpdater.openReleasesPage(context) },
+                        modifier = Modifier.testTag("settings_open_releases_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInNew,
+                            contentDescription = strings.openReleasesPageBtn
+                        )
                     }
                 }
             }
