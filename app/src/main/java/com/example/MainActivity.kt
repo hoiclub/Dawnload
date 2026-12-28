@@ -159,6 +159,8 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
     val clipboardCandidate by viewModel.clipboardCandidateUrl.collectAsStateWithLifecycle()
     val standaloneQualityItems by viewModel.standaloneQualityItems.collectAsStateWithLifecycle()
     val isExtractingMedia by viewModel.isExtractingMedia.collectAsStateWithLifecycle()
+    val verifyingMediaCount by viewModel.verifyingMediaCount.collectAsStateWithLifecycle()
+    val rejectedJunkCount by viewModel.rejectedJunkCount.collectAsStateWithLifecycle()
     val replaceLinkTask by viewModel.replaceLinkTargetTask.collectAsStateWithLifecycle()
     val browserRecaptureTask by viewModel.browserRecaptureTask.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
@@ -351,6 +353,8 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                             history = browserHistory,
                             detectedMedia = detectedMedia,
                             isExtractingMedia = isExtractingMedia,
+                            verifyingMediaCount = verifyingMediaCount,
+                            filteredJunkCount = rejectedJunkCount,
                             autoSniffEnabled = uiState.settings.autoSniffBrowserMedia,
                             adBlockEnabled = uiState.settings.adBlockEnabled,
                             recaptureTargetTask = browserRecaptureTask,

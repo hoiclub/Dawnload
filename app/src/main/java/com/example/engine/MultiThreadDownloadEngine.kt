@@ -198,6 +198,9 @@ class MultiThreadDownloadEngine(
     suspend fun probeMediaMetadata(item: DetectedMediaItem): DetectedMediaItem =
         MediaExtractor.probeMediaMetadata(client, item)
 
+    suspend fun verifyAndProbeMedia(item: DetectedMediaItem): MediaProbeOutcome =
+        MediaExtractor.verifyAndProbeMedia(client, item)
+
     suspend fun extractYouTubeStreams(url: String, fallbackTitle: String = ""): List<DetectedMediaItem> =
         YouTubeExtractor.extractStreams(client, url, fallbackTitle)
 
@@ -1916,7 +1919,8 @@ class MultiThreadDownloadEngine(
                 if (respMime.contains("dash+xml")) {
                     throw DetectedDashManifestException(resp.request.url.toString())
                 }
-                if ((task.mimeType.startsWith("video/", true) || task.mimeType.startsWith("audio/", true)) &&
+                val expectsMedia = task.mimeType.startsWith("video/", true) || task.mimeType.startsWith("audio/", true)
+                if (expectsMedia &&
                     (respMime.startsWith("image/", true) || respMime.startsWith("text/") || respMime.contains("html") || respMime.contains("json"))
                 ) {
                     return@use false
@@ -1927,7 +1931,47 @@ class MultiThreadDownloadEngine(
                 RandomAccessFile(targetFile, "rw").use { raf ->
                     val channel = raf.channel
                     body.byteStream().use { input ->
-                        while (isActive) {
+                        if (expectsMedia && segment.startByte == 0L && alreadyDone == 0L) {
+                            val headBuf = ByteArray(4096)
+                            var headLen = 0
+                            while (headLen < headBuf.size && isActive) {
+                                val r = input.read(headBuf, headLen, headBuf.size - headLen)
+                                if (r == -1) break
+                                headLen += r
+                            }
+                            if (headLen > 0) {
+                                val headBytes = headBuf.copyOf(headLen)
+                                if (MediaExtractor.isHlsPlaylistBytes(headBytes)) {
+                                    throw DetectedHlsPlaylistException(resp.request.url.toString())
+                                }
+                                if (MediaExtractor.isDashManifestBytes(headBytes)) {
+                                    throw DetectedDashManifestException(resp.request.url.toString())
+                                }
+                                if (MediaExtractor.isHtmlBytes(headBytes) ||
+                                    MediaExtractor.isJsonBytes(headBytes) ||
+                                    MediaExtractor.isRealImageBytes(headBytes)
+                                ) {
+                                    throw IllegalStateException("Máy chủ trả về tệp ảnh/trang web/JSON thay vì video ($respMime)")
+                                }
+                                val tsOffset = MediaExtractor.findMpegTsSyncOffset(headBytes).coerceAtLeast(0).coerceAtMost(headLen)
+                                val firstWrite = if (segTotal > 0) {
+                                    (segTotal - writtenInSeg).toInt().coerceAtMost(headLen - tsOffset)
+                                } else {
+                                    headLen - tsOffset
+                                }
+                                if (firstWrite > 0) {
+                                    bandwidthLimiter.acquire(firstWrite)
+                                    val byteBuf = ByteBuffer.wrap(headBuf, tsOffset, firstWrite)
+                                    var pos = segment.startByte + writtenInSeg
+                                    while (byteBuf.hasRemaining()) {
+                                        pos += channel.write(byteBuf, pos)
+                                    }
+                                    writtenInSeg += firstWrite
+                                    progressArray.set(segmentArrayIndex, writtenInSeg)
+                                }
+                            }
+                        }
+                        while (isActive && (segTotal <= 0 || writtenInSeg < segTotal)) {
                             val read = input.read(buffer)
                             if (read == -1) break
                             val maxAllowed = if (segTotal > 0) (segTotal - writtenInSeg).toInt().coerceAtMost(read) else read
@@ -2179,11 +2223,19 @@ class MultiThreadDownloadEngine(
                             throw DetectedDashManifestException(resp.request.url.toString())
                         }
                         var writeOffset = 0
-                        if (isSuspiciousMime) {
+                        if (expectsMedia) {
+                            if (MediaExtractor.isHtmlBytes(headBytes) ||
+                                MediaExtractor.isJsonBytes(headBytes) ||
+                                MediaExtractor.isRealImageBytes(headBytes)
+                            ) {
+                                throw IllegalStateException("Máy chủ trả về tệp ảnh/trang web/JSON thay vì video ($respMime)")
+                            }
                             val tsOffset = MediaExtractor.findMpegTsSyncOffset(headBytes)
-                            val isMediaMagic = MediaExtractor.isMp4OrWebmMagic(headBytes) || tsOffset >= 0
-                            if (!isMediaMagic) {
-                                throw IllegalStateException("Máy chủ trả về tệp ảnh/trang web thay vì video ($respMime)")
+                            if (isSuspiciousMime) {
+                                val isMediaMagic = MediaExtractor.isVideoOrAudioContainerMagic(headBytes)
+                                if (!isMediaMagic) {
+                                    throw IllegalStateException("Máy chủ trả về tệp ảnh/trang web thay vì video ($respMime)")
+                                }
                             }
                             if (tsOffset > 0) {
                                 writeOffset = tsOffset.coerceAtMost(headLen)

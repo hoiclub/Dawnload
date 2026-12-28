@@ -16,6 +16,8 @@ import com.example.engine.EngineEvent
 import com.example.engine.LiveTaskTelemetry
 import com.example.engine.MediaExtractor
 import com.example.engine.MediaPlatform
+import com.example.engine.MediaProbeOutcome
+import com.example.engine.MediaVerificationStatus
 import com.example.engine.RefreshLinkOutcome
 import com.example.engine.RequestHeadersUtil
 import com.example.engine.YouTubeExtractor
@@ -39,6 +41,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 enum class DownloadFilter(val labelVi: String) {
     ALL("Tất cả"),
@@ -136,6 +140,17 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val expandedDashUrls = HashSet<String>()
     private val expandedMasterUrls = HashSet<String>()
     private val probedMediaUrls = HashSet<String>()
+    private val rejectedMediaUrls = HashSet<String>()
+    private val verifyingMediaUrls = HashSet<String>()
+    private val verifySemaphore = Semaphore(4)
+    @Volatile
+    private var mediaSessionGeneration = 0
+
+    private val _verifyingMediaCount = MutableStateFlow(0)
+    val verifyingMediaCount: StateFlow<Int> = _verifyingMediaCount.asStateFlow()
+
+    private val _rejectedJunkCount = MutableStateFlow(0)
+    val rejectedJunkCount: StateFlow<Int> = _rejectedJunkCount.asStateFlow()
 
     private val _standaloneQualityItems = MutableStateFlow<List<DetectedMediaItem>?>(null)
     val standaloneQualityItems: StateFlow<List<DetectedMediaItem>?> = _standaloneQualityItems.asStateFlow()
@@ -387,12 +402,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             launchYouTubePageExtraction(pageUrl, pageTitle, ytId)
             return
         }
-        // Regular websites: clear expansion/probe caches and re-expand + re-probe existing items
+        // Regular websites: clear expansion/probe/rejection caches and re-verify existing items
         val currentItems = _detectedMedia.value.filter { !it.extractAudioFromVideo }
         expandedHlsUrls.clear()
         expandedDashUrls.clear()
         expandedMasterUrls.clear()
         probedMediaUrls.clear()
+        rejectedMediaUrls.clear()
+        _rejectedJunkCount.value = 0
         if (currentItems.isNotEmpty()) {
             recordDetectedMedia(currentItems)
         }
@@ -674,191 +691,314 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     fun recordDetectedMedia(items: List<DetectedMediaItem>) {
         if (!settings.value.autoSniffBrowserMedia || items.isEmpty()) return
         val activeYt = lastExtractedYtVideoId
+        val sessionGen = mediaSessionGeneration
         val filteredIncoming = if (activeYt != null && activeYt in verifiedYtVideoIds) {
             items.filter { it.isVerifiedStream || it.platform != MediaPlatform.YOUTUBE || it.isHls }
         } else {
             items
-        }.filterNot { MediaExtractor.isLikelyJunkMediaUrl(it.url) }
+        }.filterNot { item ->
+            val norm = MediaExtractor.normalizeKeyUrl(item.url)
+            item.verificationStatus == MediaVerificationStatus.REJECTED ||
+                MediaExtractor.isLikelyJunkMediaUrl(item.url) ||
+                norm in rejectedMediaUrls ||
+                item.url in expandedMasterUrls
+        }
         if (filteredIncoming.isEmpty()) return
-        val str = stringsForLanguage(settings.value.language)
-        _detectedMedia.update { current ->
-            val merged = LinkedHashMap<String, DetectedMediaItem>()
-            for (existing in current) {
-                if (!existing.extractAudioFromVideo && existing.url !in expandedMasterUrls) {
-                    merged[existing.uniqueKey] = existing
-                }
-            }
-            for (item in filteredIncoming) {
-                if (item.extractAudioFromVideo) continue
-                if (item.url in expandedMasterUrls) continue
-                val prev = merged[item.uniqueKey]
-                val bestDuration = maxOf(item.durationSeconds, prev?.durationSeconds ?: -1L)
-                val isStream = item.isHls || item.isDash || prev?.isHls == true || prev?.isDash == true
-                val bestSize = when {
-                    item.contentLength > 0 && !item.isEstimatedSize -> item.contentLength
-                    prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> prev.contentLength
-                    item.contentLength > 0 -> item.contentLength
-                    else -> prev?.contentLength ?: -1L
-                }
-                val bestEst = when {
-                    item.contentLength > 0 && !item.isEstimatedSize -> false
-                    prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> false
-                    item.contentLength > 0 -> item.isEstimatedSize
-                    else -> prev?.isEstimatedSize ?: false
-                }
-                val mergedItem = if (prev == null) {
-                    item
-                } else {
-                    val primary = when {
-                        (item.isHls && !prev.isHls) || (item.isDash && !prev.isDash) -> item
-                        (prev.isHls && !item.isHls) || (prev.isDash && !item.isDash) -> prev
-                        item.resolutionHeight > prev.resolutionHeight -> item
-                        prev.resolutionHeight > item.resolutionHeight -> prev
-                        !isGenericQualityLabel(item.qualityLabel) && isGenericQualityLabel(prev.qualityLabel) -> item
-                        else -> prev
-                    }
-                    val chosenLabel = if (!isGenericQualityLabel(primary.qualityLabel)) {
-                        primary.qualityLabel
-                    } else if (!isGenericQualityLabel(item.qualityLabel)) {
-                        item.qualityLabel
-                    } else {
-                        prev.qualityLabel
-                    }
-                    primary.copy(
-                        qualityLabel = chosenLabel,
-                        resolutionHeight = maxOf(item.resolutionHeight, prev.resolutionHeight),
-                        durationSeconds = bestDuration,
-                        contentLength = if (isStream && bestSize in 1L..20_000L) -1L else bestSize,
-                        isEstimatedSize = if (isStream && bestSize in 1L..20_000L) false else bestEst,
-                        bitrateBps = maxOf(item.bitrateBps, prev.bitrateBps),
-                        isHls = item.isHls || prev.isHls,
-                        isDash = (item.isDash || prev.isDash) && !(item.isHls || prev.isHls),
-                        companionAudioUrl = primary.companionAudioUrl ?: prev.companionAudioUrl,
-                        companionAudioMime = primary.companionAudioMime ?: prev.companionAudioMime,
-                        companionAudioSize = maxOf(primary.companionAudioSize, prev.companionAudioSize),
-                        companionAudioUserAgent = primary.companionAudioUserAgent ?: prev.companionAudioUserAgent,
-                        cookie = primary.cookie?.takeIf { it.isNotBlank() } ?: prev.cookie ?: item.cookie,
-                        referer = primary.referer?.takeIf { it.isNotBlank() } ?: prev.referer ?: item.referer,
-                        userAgent = primary.userAgent?.takeIf { it.isNotBlank() } ?: prev.userAgent ?: item.userAgent,
-                        customHeaders = RequestHeadersUtil.mergeHeaders(
-                            RequestHeadersUtil.mergeHeaders(prev.customHeaders, item.customHeaders),
-                            primary.customHeaders
-                        )
-                    )
-                }
-                merged[mergedItem.uniqueKey] = mergedItem
-            }
 
-            // Drop tiny junk video files (e.g. < 40 KB tracking pixels/error pages) unless they are streams
-            val validValues = merged.values.filter { item ->
-                item.isHls || item.isDash || item.isVerifiedStream || item.isAudioOnly ||
-                    item.contentLength <= 0L || item.contentLength >= 40_000L
-            }.ifEmpty { merged.values.toList() }
-
-            // Propagate any known duration on this page across all streams missing duration
-            val knownDuration = validValues
-                .map { it.durationSeconds }
-                .firstOrNull { it > 0L } ?: -1L
-
-            // If fallback YouTube adaptive video streams lack companionAudioUrl, attach native audio stream if detected
-            val fallbackAacAudio = validValues.firstOrNull {
-                it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
-                    it.mimeType.contains("mp4", true)
-            }
-            val fallbackWebmAudio = validValues.firstOrNull {
-                it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
-                    it.mimeType.contains("webm", true)
-            }
-
-            val enrichedList = validValues.map { item ->
-                val dur = if (item.durationSeconds > 0L) item.durationSeconds else knownDuration
-                val estSize = if (item.contentLength <= 0L && item.bitrateBps > 0L && dur > 0L) {
-                    (item.bitrateBps * dur) / 8L
-                } else {
-                    item.contentLength
-                }
-                val estFlag = item.isEstimatedSize || (item.contentLength <= 0L && estSize > 0L)
-                val needsAudioPair = item.platform == MediaPlatform.YOUTUBE &&
-                    !item.isAudioOnly && !item.isHls &&
-                    item.companionAudioUrl.isNullOrBlank() &&
-                    item.qualityLabel.contains("Video", true)
-                val pairedAudio = if (needsAudioPair) {
-                    if (item.mimeType.contains("webm", true)) fallbackWebmAudio else fallbackAacAudio
-                } else null
-
-                item.copy(
-                    durationSeconds = dur,
-                    contentLength = estSize,
-                    isEstimatedSize = estFlag,
-                    companionAudioUrl = item.companionAudioUrl ?: pairedAudio?.url,
-                    companionAudioMime = item.companionAudioMime ?: pairedAudio?.mimeType,
-                    companionAudioSize = if (item.companionAudioSize > 0L) item.companionAudioSize else (pairedAudio?.contentLength ?: -1L),
-                    companionAudioUserAgent = item.companionAudioUserAgent ?: pairedAudio?.userAgent
-                )
-            }.toMutableList()
-
-            // Always ensure an "Audio Only" option is available when video streams are detected
-            val synthesizedAudio = MediaExtractor.synthesizeAudioOption(enrichedList, str.audioOnlyLabel)
-            if (synthesizedAudio != null) {
-                enrichedList.add(synthesizedAudio)
-            }
-
-            enrichedList
-                .sortedWith(
-                    compareBy<DetectedMediaItem> { it.isAudioOnly }
-                        .thenByDescending { it.resolutionHeight > 0 }
-                        .thenByDescending { it.resolutionHeight }
-                        .thenByDescending { it.contentLength >= 150_000L || it.isHls || it.isDash }
-                        .thenByDescending { it.contentLength }
-                        .thenByDescending { it.detectedAt }
-                )
-                .take(40)
+        val readyItems = filteredIncoming.filter {
+            it.isVerifiedStream ||
+                it.verificationStatus == MediaVerificationStatus.VERIFIED ||
+                it.extractAudioFromVideo
+        }
+        val pendingItems = filteredIncoming.filterNot {
+            it.isVerifiedStream ||
+                it.verificationStatus == MediaVerificationStatus.VERIFIED ||
+                it.extractAudioFromVideo
         }
 
-        // Expand HLS Master Playlists asynchronously into multi-quality variants
-        filteredIncoming.filter { it.isHls }.forEach { hls ->
+        val str = stringsForLanguage(settings.value.language)
+        if (readyItems.isNotEmpty()) {
+            _detectedMedia.update { current ->
+                val merged = LinkedHashMap<String, DetectedMediaItem>()
+                for (existing in current) {
+                    val norm = MediaExtractor.normalizeKeyUrl(existing.url)
+                    if (!existing.extractAudioFromVideo &&
+                        existing.url !in expandedMasterUrls &&
+                        norm !in rejectedMediaUrls
+                    ) {
+                        merged[existing.uniqueKey] = existing
+                    }
+                }
+                for (item in readyItems) {
+                    if (item.extractAudioFromVideo) continue
+                    val norm = MediaExtractor.normalizeKeyUrl(item.url)
+                    if (item.url in expandedMasterUrls || norm in rejectedMediaUrls) continue
+                    val prev = merged[item.uniqueKey]
+                    val bestDuration = maxOf(item.durationSeconds, prev?.durationSeconds ?: -1L)
+                    val isStream = item.isHls || item.isDash || prev?.isHls == true || prev?.isDash == true
+                    val bestSize = when {
+                        item.contentLength > 0 && !item.isEstimatedSize -> item.contentLength
+                        prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> prev.contentLength
+                        item.contentLength > 0 -> item.contentLength
+                        else -> prev?.contentLength ?: -1L
+                    }
+                    val bestEst = when {
+                        item.contentLength > 0 && !item.isEstimatedSize -> false
+                        prev != null && prev.contentLength > 0 && !prev.isEstimatedSize -> false
+                        item.contentLength > 0 -> item.isEstimatedSize
+                        else -> prev?.isEstimatedSize ?: false
+                    }
+                    val mergedItem = if (prev == null) {
+                        item
+                    } else {
+                        val primary = when {
+                            (item.isHls && !prev.isHls) || (item.isDash && !prev.isDash) -> item
+                            (prev.isHls && !item.isHls) || (prev.isDash && !item.isDash) -> prev
+                            item.resolutionHeight > prev.resolutionHeight -> item
+                            prev.resolutionHeight > item.resolutionHeight -> prev
+                            !isGenericQualityLabel(item.qualityLabel) && isGenericQualityLabel(prev.qualityLabel) -> item
+                            else -> prev
+                        }
+                        val chosenLabel = if (!isGenericQualityLabel(primary.qualityLabel)) {
+                            primary.qualityLabel
+                        } else if (!isGenericQualityLabel(item.qualityLabel)) {
+                            item.qualityLabel
+                        } else {
+                            prev.qualityLabel
+                        }
+                        primary.copy(
+                            qualityLabel = chosenLabel,
+                            resolutionHeight = maxOf(item.resolutionHeight, prev.resolutionHeight),
+                            durationSeconds = bestDuration,
+                            contentLength = if (isStream && bestSize in 1L..20_000L) -1L else bestSize,
+                            isEstimatedSize = if (isStream && bestSize in 1L..20_000L) false else bestEst,
+                            bitrateBps = maxOf(item.bitrateBps, prev.bitrateBps),
+                            isHls = item.isHls || prev.isHls,
+                            isDash = (item.isDash || prev.isDash) && !(item.isHls || prev.isHls),
+                            isVerifiedStream = item.isVerifiedStream || prev.isVerifiedStream,
+                            verificationStatus = if (item.verificationStatus == MediaVerificationStatus.VERIFIED ||
+                                prev.verificationStatus == MediaVerificationStatus.VERIFIED
+                            ) MediaVerificationStatus.VERIFIED else primary.verificationStatus,
+                            isEncryptedAes128 = item.isEncryptedAes128 || prev.isEncryptedAes128,
+                            hasUnsupportedDrm = item.hasUnsupportedDrm || prev.hasUnsupportedDrm,
+                            isShortClip = item.isShortClip && (prev.isShortClip || prev.durationSeconds <= 0L),
+                            companionAudioUrl = primary.companionAudioUrl ?: prev.companionAudioUrl,
+                            companionAudioMime = primary.companionAudioMime ?: prev.companionAudioMime,
+                            companionAudioSize = maxOf(primary.companionAudioSize, prev.companionAudioSize),
+                            companionAudioUserAgent = primary.companionAudioUserAgent ?: prev.companionAudioUserAgent,
+                            cookie = primary.cookie?.takeIf { it.isNotBlank() } ?: prev.cookie ?: item.cookie,
+                            referer = primary.referer?.takeIf { it.isNotBlank() } ?: prev.referer ?: item.referer,
+                            userAgent = primary.userAgent?.takeIf { it.isNotBlank() } ?: prev.userAgent ?: item.userAgent,
+                            customHeaders = RequestHeadersUtil.mergeHeaders(
+                                RequestHeadersUtil.mergeHeaders(prev.customHeaders, item.customHeaders),
+                                primary.customHeaders
+                            )
+                        )
+                    }
+                    merged[mergedItem.uniqueKey] = mergedItem
+                }
+
+                // Drop tiny junk video files (e.g. < 50 KB tracking pixels/error pages) unless they are streams
+                val validValues = merged.values.filter { item ->
+                    item.isHls || item.isDash || item.isAudioOnly ||
+                        item.contentLength <= 0L || item.contentLength >= 50_000L
+                }
+
+                // Propagate any known duration on this page across all streams missing duration
+                val knownDuration = validValues
+                    .map { it.durationSeconds }
+                    .firstOrNull { it > 0L } ?: -1L
+
+                // If fallback YouTube adaptive video streams lack companionAudioUrl, attach native audio stream if detected
+                val fallbackAacAudio = validValues.firstOrNull {
+                    it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
+                        it.mimeType.contains("mp4", true)
+                }
+                val fallbackWebmAudio = validValues.firstOrNull {
+                    it.platform == MediaPlatform.YOUTUBE && it.isAudioOnly && !it.extractAudioFromVideo &&
+                        it.mimeType.contains("webm", true)
+                }
+
+                val enrichedList = validValues.map { item ->
+                    val dur = if (item.durationSeconds > 0L) item.durationSeconds else knownDuration
+                    val estSize = if (item.contentLength <= 0L && item.bitrateBps > 0L && dur > 0L) {
+                        (item.bitrateBps * dur) / 8L
+                    } else {
+                        item.contentLength
+                    }
+                    val estFlag = item.isEstimatedSize || (item.contentLength <= 0L && estSize > 0L)
+                    val needsAudioPair = item.platform == MediaPlatform.YOUTUBE &&
+                        !item.isAudioOnly && !item.isHls &&
+                        item.companionAudioUrl.isNullOrBlank() &&
+                        item.qualityLabel.contains("Video", true)
+                    val pairedAudio = if (needsAudioPair) {
+                        if (item.mimeType.contains("webm", true)) fallbackWebmAudio else fallbackAacAudio
+                    } else null
+
+                    item.copy(
+                        durationSeconds = dur,
+                        contentLength = estSize,
+                        isEstimatedSize = estFlag,
+                        companionAudioUrl = item.companionAudioUrl ?: pairedAudio?.url,
+                        companionAudioMime = item.companionAudioMime ?: pairedAudio?.mimeType,
+                        companionAudioSize = if (item.companionAudioSize > 0L) item.companionAudioSize else (pairedAudio?.contentLength ?: -1L),
+                        companionAudioUserAgent = item.companionAudioUserAgent ?: pairedAudio?.userAgent
+                    )
+                }.toMutableList()
+
+                // Always ensure an "Audio Only" option is available when video streams are detected
+                val synthesizedAudio = MediaExtractor.synthesizeAudioOption(enrichedList, str.audioOnlyLabel)
+                if (synthesizedAudio != null) {
+                    enrichedList.add(synthesizedAudio)
+                }
+
+                enrichedList
+                    .sortedWith(
+                        compareBy<DetectedMediaItem> { it.isAudioOnly }
+                            .thenBy { it.isShortClip }
+                            .thenByDescending { it.isVerifiedStream }
+                            .thenByDescending { it.resolutionHeight > 0 }
+                            .thenByDescending { it.resolutionHeight }
+                            .thenByDescending { it.contentLength >= 150_000L || it.isHls || it.isDash }
+                            .thenByDescending { it.contentLength }
+                            .thenByDescending { it.detectedAt }
+                    )
+                    .take(40)
+            }
+        }
+
+        // Verify ALL unverified incoming items asynchronously BEFORE showing them in the list
+        pendingItems.forEach { candidate ->
+            val normUrl = MediaExtractor.normalizeKeyUrl(candidate.url)
+            if (normUrl in rejectedMediaUrls || !verifyingMediaUrls.add(normUrl)) return@forEach
+            _verifyingMediaCount.update { it + 1 }
+            viewModelScope.launch {
+                try {
+                    val outcome = verifySemaphore.withPermit {
+                        engine.verifyAndProbeMedia(candidate)
+                    }
+                    if (sessionGen != mediaSessionGeneration) return@launch
+                    when (outcome) {
+                        is MediaProbeOutcome.Verified -> {
+                            if (outcome.expandedVariants.isNotEmpty()) {
+                                expandedMasterUrls.add(candidate.url)
+                                expandedMasterUrls.add(outcome.item.url)
+                                expandedHlsUrls.add(candidate.url)
+                                expandedHlsUrls.add(outcome.item.url)
+                                expandedDashUrls.add(candidate.url)
+                                expandedDashUrls.add(outcome.item.url)
+                                _detectedMedia.update { list ->
+                                    list.filterNot { it.url == candidate.url || it.url == outcome.item.url }
+                                }
+                                recordDetectedMedia(outcome.expandedVariants)
+                            } else {
+                                recordDetectedMedia(listOf(outcome.item))
+                            }
+                        }
+                        is MediaProbeOutcome.Rejected -> {
+                            rejectedMediaUrls.add(normUrl)
+                            _detectedMedia.update { list ->
+                                list.filterNot { MediaExtractor.normalizeKeyUrl(it.url) == normUrl }
+                            }
+                            _rejectedJunkCount.update { it + 1 }
+                        }
+                    }
+                } finally {
+                    verifyingMediaUrls.remove(normUrl)
+                    if (sessionGen == mediaSessionGeneration) {
+                        _verifyingMediaCount.update { (it - 1).coerceAtLeast(0) }
+                    }
+                }
+            }
+        }
+
+        // Expand verified HLS Master Playlists asynchronously into multi-quality variants (drop if dead/fake)
+        readyItems.filter { it.isHls }.forEach { hls ->
             if (expandedHlsUrls.add(hls.url)) {
                 viewModelScope.launch {
                     val variants = engine.expandHlsVariants(hls)
+                    if (sessionGen != mediaSessionGeneration) return@launch
                     if (variants.isNotEmpty()) {
                         val expandedToDifferentUrls = variants.any { it.url != hls.url }
                         if (expandedToDifferentUrls) {
                             expandedMasterUrls.add(hls.url)
                             _detectedMedia.update { list -> list.filterNot { it.url == hls.url } }
                         }
-                        recordDetectedMedia(variants)
+                        val marked = variants.map {
+                            it.copy(isVerifiedStream = true, verificationStatus = MediaVerificationStatus.VERIFIED)
+                        }
+                        recordDetectedMedia(marked)
+                    } else {
+                        val normUrl = MediaExtractor.normalizeKeyUrl(hls.url)
+                        rejectedMediaUrls.add(normUrl)
+                        _detectedMedia.update { list -> list.filterNot { MediaExtractor.normalizeKeyUrl(it.url) == normUrl } }
+                        _rejectedJunkCount.update { it + 1 }
                     }
                 }
             }
         }
 
-        // Expand MPEG-DASH (.mpd) manifests asynchronously into multi-quality video + audio variants
-        filteredIncoming.filter { it.isDash && !it.url.contains("#dash_rep=") }.forEach { dash ->
+        // Expand verified MPEG-DASH (.mpd) manifests asynchronously (drop if dead/fake)
+        readyItems.filter { it.isDash && !it.url.contains("#dash_rep=") }.forEach { dash ->
             if (expandedDashUrls.add(dash.url)) {
                 viewModelScope.launch {
                     val variants = engine.expandDashVariants(dash)
+                    if (sessionGen != mediaSessionGeneration) return@launch
                     if (variants.isNotEmpty()) {
                         expandedMasterUrls.add(dash.url)
                         _detectedMedia.update { list -> list.filterNot { it.url == dash.url } }
-                        recordDetectedMedia(variants)
+                        val marked = variants.map {
+                            it.copy(isVerifiedStream = true, verificationStatus = MediaVerificationStatus.VERIFIED)
+                        }
+                        recordDetectedMedia(marked)
+                    } else {
+                        val normUrl = MediaExtractor.normalizeKeyUrl(dash.url)
+                        rejectedMediaUrls.add(normUrl)
+                        _detectedMedia.update { list -> list.filterNot { MediaExtractor.normalizeKeyUrl(it.url) == normUrl } }
+                        _rejectedJunkCount.update { it + 1 }
                     }
                 }
             }
         }
 
-        // Probe real file size / HLS duration / hidden HLS or DASH Content-Type asynchronously
-        filteredIncoming.filter {
+        // Probe verified items missing size/duration (and remove if verification reveals HTML/image/error)
+        readyItems.filter {
             !it.extractAudioFromVideo && (it.contentLength <= 0L || (it.isHls && it.durationSeconds <= 0L))
         }.take(16).forEach { candidate ->
             if (probedMediaUrls.add(candidate.url)) {
                 viewModelScope.launch {
-                    val probed = engine.probeMediaMetadata(candidate)
-                    val discoveredStreamType = (probed.isHls && !candidate.isHls) || (probed.isDash && !candidate.isDash)
-                    if (discoveredStreamType ||
-                        probed.contentLength != candidate.contentLength ||
-                        probed.durationSeconds != candidate.durationSeconds
-                    ) {
-                        recordDetectedMedia(listOf(probed))
+                    val outcome = verifySemaphore.withPermit {
+                        engine.verifyAndProbeMedia(candidate)
+                    }
+                    if (sessionGen != mediaSessionGeneration) return@launch
+                    when (outcome) {
+                        is MediaProbeOutcome.Verified -> {
+                            if (outcome.expandedVariants.isNotEmpty()) {
+                                expandedMasterUrls.add(candidate.url)
+                                _detectedMedia.update { list -> list.filterNot { it.url == candidate.url } }
+                                recordDetectedMedia(outcome.expandedVariants)
+                            } else {
+                                val probed = outcome.item
+                                val discoveredStreamType = (probed.isHls && !candidate.isHls) || (probed.isDash && !candidate.isDash)
+                                if (discoveredStreamType ||
+                                    probed.contentLength != candidate.contentLength ||
+                                    probed.durationSeconds != candidate.durationSeconds ||
+                                    probed.isEncryptedAes128 != candidate.isEncryptedAes128 ||
+                                    probed.hasUnsupportedDrm != candidate.hasUnsupportedDrm ||
+                                    probed.isShortClip != candidate.isShortClip
+                                ) {
+                                    recordDetectedMedia(listOf(probed))
+                                }
+                            }
+                        }
+                        is MediaProbeOutcome.Rejected -> {
+                            val normUrl = MediaExtractor.normalizeKeyUrl(candidate.url)
+                            rejectedMediaUrls.add(normUrl)
+                            _detectedMedia.update { list ->
+                                list.filterNot { MediaExtractor.normalizeKeyUrl(it.url) == normUrl }
+                            }
+                            _rejectedJunkCount.update { it + 1 }
+                        }
                     }
                 }
             }
@@ -866,11 +1006,16 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun clearDetectedMedia() {
+        mediaSessionGeneration++
         _detectedMedia.value = emptyList()
         expandedHlsUrls.clear()
         expandedDashUrls.clear()
         expandedMasterUrls.clear()
         probedMediaUrls.clear()
+        rejectedMediaUrls.clear()
+        verifyingMediaUrls.clear()
+        _verifyingMediaCount.value = 0
+        _rejectedJunkCount.value = 0
     }
 
     fun selectTaskDetail(taskId: Long?) {

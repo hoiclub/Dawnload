@@ -277,7 +277,14 @@ data class AppStrings(
     val requestContextLabel: String,
     val mp4OutputBadge: String,
     val bitrateLabelTitle: String,
-    val suggestedFileLabel: String
+    val suggestedFileLabel: String,
+    // Media Verification Badges
+    val verifiedMediaBadge: String,
+    val verifyingMediaStatus: String,
+    val filteredJunkBadge: String,
+    val encryptedAes128Badge: String,
+    val drmUnsupportedBadge: String,
+    val shortClipBadge: String
 )
 
 val ViAppStrings = AppStrings(
@@ -531,7 +538,13 @@ val ViAppStrings = AppStrings(
     requestContextLabel = "Ngữ cảnh phiên web",
     mp4OutputBadge = "Xuất MP4",
     bitrateLabelTitle = "Bitrate",
-    suggestedFileLabel = "Tên tệp gợi ý"
+    suggestedFileLabel = "Tên tệp gợi ý",
+    verifiedMediaBadge = "Đã xác thực",
+    verifyingMediaStatus = "Đang kiểm tra xác thực %d link media...",
+    filteredJunkBadge = "Đã lọc %d link giả/lỗi",
+    encryptedAes128Badge = "AES-128",
+    drmUnsupportedBadge = "DRM (không hỗ trợ)",
+    shortClipBadge = "Clip ngắn"
 )
 
 val EnAppStrings = AppStrings(
@@ -785,7 +798,13 @@ val EnAppStrings = AppStrings(
     requestContextLabel = "Request context",
     mp4OutputBadge = "MP4 output",
     bitrateLabelTitle = "Bitrate",
-    suggestedFileLabel = "Suggested file"
+    suggestedFileLabel = "Suggested file",
+    verifiedMediaBadge = "Verified",
+    verifyingMediaStatus = "Verifying %d media links...",
+    filteredJunkBadge = "Filtered %d fake/broken links",
+    encryptedAes128Badge = "AES-128",
+    drmUnsupportedBadge = "DRM (unsupported)",
+    shortClipBadge = "Short clip"
 )
 
 fun stringsForLanguage(language: AppLanguage): AppStrings = when (language) {

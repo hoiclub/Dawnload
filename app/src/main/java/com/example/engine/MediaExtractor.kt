@@ -25,6 +25,12 @@ enum class MediaPlatform(val labelVi: String) {
     WEB("Trang web")
 }
 
+enum class MediaVerificationStatus {
+    PENDING,
+    VERIFIED,
+    REJECTED
+}
+
 data class DetectedMediaItem(
     val url: String,
     val title: String,
@@ -51,6 +57,11 @@ data class DetectedMediaItem(
     val companionAudioUserAgent: String? = null,
     val sourcePageUrl: String? = null,
     val isVerifiedStream: Boolean = false,
+    val verificationStatus: MediaVerificationStatus = if (isVerifiedStream) MediaVerificationStatus.VERIFIED else MediaVerificationStatus.PENDING,
+    val detectionSource: String = "network",
+    val isEncryptedAes128: Boolean = false,
+    val hasUnsupportedDrm: Boolean = false,
+    val isShortClip: Boolean = false,
     val detectedAt: Long = System.currentTimeMillis()
 ) {
     val uniqueKey: String
@@ -105,14 +116,34 @@ data class DetectedMediaItem(
         }
 }
 
+sealed class MediaProbeOutcome {
+    data class Verified(
+        val item: DetectedMediaItem,
+        val expandedVariants: List<DetectedMediaItem> = emptyList()
+    ) : MediaProbeOutcome()
+
+    data class Rejected(val reason: String) : MediaProbeOutcome()
+}
+
 object MediaExtractor {
 
     private val RANGE_NOISE_PARAMS = setOf("range", "rn", "rbuf", "bytestart", "byteend")
 
     private val IGNORED_EXTENSIONS = setOf(
-        "js", "mjs", "css", "png", "jpg", "jpeg", "webp", "svg", "gif",
-        "woff", "woff2", "ttf", "otf", "ico", "json", "xml",
-        "ts", "m4s", "vtt", "srt", "ass", "bif"
+        "js", "mjs", "css", "png", "jpg", "jpeg", "webp", "svg", "gif", "bmp",
+        "woff", "woff2", "ttf", "otf", "ico", "json", "xml", "html", "htm", "php",
+        "ts", "m4s", "vtt", "srt", "ass", "bif", "txt", "map"
+    )
+
+    private val BLOCKED_SEC_FETCH_DESTS = setOf(
+        "image", "style", "script", "font", "document", "iframe", "frame",
+        "manifest", "worker", "sharedworker", "serviceworker", "object",
+        "embed", "track", "xslt"
+    )
+
+    private val NON_MEDIA_PATH_REGEX = Regex(
+        "/(?:ads?|adserv\\w*|preroll|pre-roll|midroll|postroll|tvc|vast|vpaid|popunder|banner|banners|sponsor\\w*|watermark|bumper|pixel|sprite|sprites|thumb|thumbs|thumbnail|thumbnails|poster|posters|cover|covers|avatar|avatars|logo|logos|icon|icons|teaser|trailer|storyboards?)(?:[/_\\.\\-]|$)",
+        RegexOption.IGNORE_CASE
     )
 
     private val JUNK_MEDIA_MARKERS = listOf(
@@ -120,6 +151,7 @@ object MediaExtractor {
         "/empty.mp4",
         "/silent.mp4",
         "/pixel.mp4",
+        "/dummy.mp4",
         "/sprite",
         "preview_thumb",
         "thumbnail_preview",
@@ -127,18 +159,70 @@ object MediaExtractor {
         "storyboards",
         "/vast/",
         "/preroll",
-        "/pre-roll"
+        "/pre-roll",
+        "/midroll",
+        "/postroll"
+    )
+
+    private val DOC_OR_ARCHIVE_EXTS = setOf(
+        "zip", "rar", "7z", "apk", "xapk", "pdf", "doc", "docx",
+        "xls", "xlsx", "ppt", "pptx", "epub", "iso", "exe", "dmg", "bin", "tar", "gz"
+    )
+
+    private val DASH_MPD_TAG_REGEX = Regex("<MPD[\\s>/]", RegexOption.IGNORE_CASE)
+    private val HTML_MARKER_REGEX = Regex(
+        "^(?:<!doctype\\s+html|<html\\b|<head\\b|<title\\b|<body\\b|<script\\b|<!--)",
+        RegexOption.IGNORE_CASE
     )
 
     fun normalizeKeyUrl(url: String): String = stripQueryParams(url, RANGE_NOISE_PARAMS)
 
+    fun isBlockedSecFetchDest(requestHeaders: Map<String, String>): Boolean {
+        val dest = requestHeaders.entries
+            .firstOrNull { it.key.equals("Sec-Fetch-Dest", ignoreCase = true) }
+            ?.value
+            ?.trim()
+            ?.lowercase(Locale.US)
+            ?: return false
+        return dest in BLOCKED_SEC_FETCH_DESTS
+    }
+
+    fun isLikelyAdOrPreviewUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        val cleanPath = lower.substringBefore('?').substringBefore('#')
+        val pathOnly = runCatching { URI(cleanPath).path.orEmpty() }.getOrDefault(cleanPath)
+        if (NON_MEDIA_PATH_REGEX.containsMatchIn(pathOnly)) return true
+        return JUNK_MEDIA_MARKERS.any { cleanPath.contains(it) }
+    }
+
     fun isLikelyJunkMediaUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.US)
         val cleanPath = lower.substringBefore('?').substringBefore('#')
-        if (cleanPath.endsWith("/init.mp4") || lower.contains("_init.mp4") || lower.contains("-init.mp4")) {
+        if (cleanPath.endsWith("/init.mp4") || cleanPath.contains("_init.mp4") || cleanPath.contains("-init.mp4")) {
             return true
         }
+        if (isLikelyAdOrPreviewUrl(url)) return true
         return JUNK_MEDIA_MARKERS.any { lower.contains(it) }
+    }
+
+    private fun skipUtf8BomAndWhitespaceIndex(bytes: ByteArray): Int {
+        var idx = 0
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            idx = 3
+        }
+        while (idx < bytes.size) {
+            val b = bytes[idx]
+            if (b == ' '.code.toByte() || b == '\t'.code.toByte() || b == '\r'.code.toByte() || b == '\n'.code.toByte()) {
+                idx++
+            } else {
+                break
+            }
+        }
+        return idx
     }
 
     /**
@@ -146,26 +230,56 @@ object MediaExtractor {
      */
     fun isHlsPlaylistBytes(bytes: ByteArray): Boolean {
         if (bytes.size < 7) return false
-        var idx = 0
-        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
-            idx = 3
-        }
+        val idx = skipUtf8BomAndWhitespaceIndex(bytes)
+        if (idx >= bytes.size) return false
         val sampleLen = minOf(bytes.size - idx, 64)
-        val head = String(bytes, idx, sampleLen, Charsets.UTF_8).trimStart()
+        val head = String(bytes, idx, sampleLen, Charsets.UTF_8)
         return head.startsWith("#EXTM3U")
     }
 
+    fun isHtmlBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 5) return false
+        val idx = skipUtf8BomAndWhitespaceIndex(bytes)
+        if (idx >= bytes.size) return false
+        val sampleLen = minOf(bytes.size - idx, 512)
+        val head = String(bytes, idx, sampleLen, Charsets.UTF_8)
+        if (HTML_MARKER_REGEX.containsMatchIn(head)) return true
+        val lower = head.lowercase(Locale.US)
+        return lower.contains("<!doctype html") ||
+            lower.contains("<html") ||
+            lower.contains("<title>just a moment") ||
+            lower.contains("attention required! | cloudflare") ||
+            lower.contains("cf-browser-verification")
+    }
+
     fun isDashManifestBytes(bytes: ByteArray): Boolean {
-        if (bytes.size < 4) return false
-        val sampleLen = minOf(bytes.size, 512)
-        val head = String(bytes, 0, sampleLen, Charsets.UTF_8)
-        return head.contains("<MPD", ignoreCase = true)
+        if (bytes.size < 5) return false
+        if (isHtmlBytes(bytes)) return false
+        val idx = skipUtf8BomAndWhitespaceIndex(bytes)
+        if (idx >= bytes.size) return false
+        val sampleLen = minOf(bytes.size - idx, 1024)
+        val head = String(bytes, idx, sampleLen, Charsets.UTF_8)
+        return DASH_MPD_TAG_REGEX.containsMatchIn(head)
+    }
+
+    fun isJsonBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 2) return false
+        if (isVideoOrAudioContainerMagic(bytes) || isHlsPlaylistBytes(bytes) || isDashManifestBytes(bytes)) return false
+        val idx = skipUtf8BomAndWhitespaceIndex(bytes)
+        if (idx >= bytes.size) return false
+        val first = bytes[idx].toInt().toChar()
+        if (first != '{' && first != '[') return false
+        val sampleLen = minOf(bytes.size - idx, 512)
+        val head = String(bytes, idx, sampleLen, Charsets.UTF_8)
+        return head.contains('"') || head.contains(':')
     }
 
     fun isMp4OrWebmMagic(bytes: ByteArray): Boolean {
         if (bytes.size >= 8) {
             val box = String(bytes, 4, 4, Charsets.US_ASCII)
-            if (box == "ftyp" || box == "moov" || box == "styp" || box == "mdat") return true
+            if (box == "ftyp" || box == "moov" || box == "styp" || box == "mdat" || box == "free" || box == "wide") {
+                return true
+            }
         }
         if (bytes.size >= 4 &&
             bytes[0] == 0x1A.toByte() && bytes[1] == 0x45.toByte() &&
@@ -174,6 +288,110 @@ object MediaExtractor {
             return true
         }
         return false
+    }
+
+    fun isVideoOrAudioContainerMagic(bytes: ByteArray): Boolean {
+        if (isMp4OrWebmMagic(bytes)) return true
+        if (findMpegTsSyncOffset(bytes) >= 0) return true
+        // AVI: RIFF....AVI 
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'A'.code.toByte() && bytes[9] == 'V'.code.toByte() &&
+            bytes[10] == 'I'.code.toByte() && bytes[11] == ' '.code.toByte()
+        ) return true
+        // WAV: RIFF....WAVE
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() && bytes[11] == 'E'.code.toByte()
+        ) return true
+        // FLV
+        if (bytes.size >= 4 &&
+            bytes[0] == 'F'.code.toByte() && bytes[1] == 'L'.code.toByte() &&
+            bytes[2] == 'V'.code.toByte() && bytes[3] == 0x01.toByte()
+        ) return true
+        // MP3 (ID3 tag or MPEG audio frame sync)
+        if (bytes.size >= 3 &&
+            bytes[0] == 'I'.code.toByte() && bytes[1] == 'D'.code.toByte() && bytes[2] == '3'.code.toByte()
+        ) return true
+        if (bytes.size >= 2 &&
+            bytes[0] == 0xFF.toByte() && ((bytes[1].toInt() and 0xE0) == 0xE0)
+        ) return true
+        // OGG
+        if (bytes.size >= 4 &&
+            bytes[0] == 'O'.code.toByte() && bytes[1] == 'g'.code.toByte() &&
+            bytes[2] == 'g'.code.toByte() && bytes[3] == 'S'.code.toByte()
+        ) return true
+        // FLAC
+        if (bytes.size >= 4 &&
+            bytes[0] == 'f'.code.toByte() && bytes[1] == 'L'.code.toByte() &&
+            bytes[2] == 'a'.code.toByte() && bytes[3] == 'C'.code.toByte()
+        ) return true
+        return false
+    }
+
+    /**
+     * Returns true ONLY when bytes match a real image signature AND are NOT a disguised HLS/DASH/video stream
+     * (e.g., fake PNG header prepended before MPEG-TS packets).
+     */
+    fun isRealImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        if (isDisguisedMediaBytes(bytes)) return false
+        // PNG: 89 50 4E 47
+        val isPng = bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
+        // JPEG: FF D8 FF
+        val isJpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        // GIF: GIF8
+        val isGif = bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == '8'.code.toByte()
+        // WebP: RIFF....WEBP
+        val isWebp = bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        // BMP: BM
+        val isBmp = bytes[0] == 'B'.code.toByte() && bytes[1] == 'M'.code.toByte()
+        // ICO: 00 00 01 00
+        val isIco = bytes[0] == 0x00.toByte() && bytes[1] == 0x00.toByte() &&
+            bytes[2] == 0x01.toByte() && bytes[3] == 0x00.toByte()
+        if (isPng || isJpeg || isGif || isWebp || isBmp || isIco) return true
+        // SVG
+        val idx = skipUtf8BomAndWhitespaceIndex(bytes)
+        if (idx < bytes.size) {
+            val head = String(bytes, idx, minOf(bytes.size - idx, 160), Charsets.UTF_8).lowercase(Locale.US)
+            if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.contains("<svg"))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isArchiveOrDocMagic(ext: String, bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val lowerExt = ext.lowercase(Locale.US)
+        val isPdf = bytes.size >= 5 && String(bytes, 0, 5, Charsets.US_ASCII) == "%PDF-"
+        val isZip = bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte() &&
+            ((bytes[2] == 0x03.toByte() && bytes[3] == 0x04.toByte()) ||
+                (bytes[2] == 0x05.toByte() && bytes[3] == 0x06.toByte()))
+        val isRar = bytes[0] == 'R'.code.toByte() && bytes[1] == 'a'.code.toByte() &&
+            bytes[2] == 'r'.code.toByte() && bytes[3] == '!'.code.toByte()
+        val is7z = bytes.size >= 6 &&
+            bytes[0] == 0x37.toByte() && bytes[1] == 0x7A.toByte() &&
+            bytes[2] == 0xBC.toByte() && bytes[3] == 0xAF.toByte() &&
+            bytes[4] == 0x27.toByte() && bytes[5] == 0x1C.toByte()
+        val isGz = bytes[0] == 0x1F.toByte() && bytes[1] == 0x8B.toByte()
+        return when (lowerExt) {
+            "pdf" -> isPdf
+            "zip", "apk", "xapk", "docx", "xlsx", "pptx", "epub" -> isZip
+            "rar" -> isRar
+            "7z" -> is7z
+            "gz" -> isGz
+            else -> isPdf || isZip || isRar || is7z || isGz
+        }
     }
 
     /**
@@ -215,8 +433,7 @@ object MediaExtractor {
     fun isDisguisedMediaBytes(bytes: ByteArray): Boolean {
         return isHlsPlaylistBytes(bytes) ||
             isDashManifestBytes(bytes) ||
-            isMp4OrWebmMagic(bytes) ||
-            findMpegTsSyncOffset(bytes) >= 0
+            isVideoOrAudioContainerMagic(bytes)
     }
 
     fun deriveOrigin(referer: String?): String? {
@@ -376,8 +593,23 @@ object MediaExtractor {
         val cleanPath = lower.substringBefore('?').substringBefore('#')
         val ext = cleanPath.substringAfterLast('.', "")
         if (ext in IGNORED_EXTENSIONS) return null
+        if (isBlockedSecFetchDest(requestHeaders)) return null
+        val acceptHeader = requestHeaders.entries
+            .firstOrNull { it.key.equals("Accept", true) }
+            ?.value.orEmpty()
+            .lowercase(Locale.US)
+        if ((acceptHeader.startsWith("image/") || acceptHeader.startsWith("text/html") || acceptHeader.startsWith("text/css")) &&
+            ext != "m3u8" && ext != "mpd"
+        ) {
+            return null
+        }
         if (isLikelyJunkMediaUrl(requestUrl)) return null
         if (AdBlocker.isAdRequest(requestUrl, pageUrl)) return null
+        val queryParams = parseQueryParams(requestUrl)
+        val queryFormat = queryParams["format"]?.lowercase(Locale.US).orEmpty()
+        val queryType = queryParams["type"]?.lowercase(Locale.US).orEmpty()
+        val queryMime = queryParams["mime"]?.lowercase(Locale.US).orEmpty()
+        val queryMimeType = queryParams["mime_type"]?.lowercase(Locale.US).orEmpty()
 
         val headerReferer = requestHeaders.entries.firstOrNull { it.key.equals("Referer", true) }?.value
         val headerUa = requestHeaders.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
@@ -423,12 +655,11 @@ object MediaExtractor {
             )
         }
 
-        // 2. HLS m3u8 playlists (including extensionless / query-param routes)
+        // 2. HLS m3u8 playlists (path-only or explicit format/type/mime query keys — never random redirect values!)
         val isHlsUrl = ext == "m3u8" ||
-            lower.contains(".m3u8?") ||
-            lower.contains("format=m3u8") ||
-            lower.contains("type=hls") ||
-            lower.contains("mpegurl") ||
+            queryFormat == "m3u8" || queryFormat == "hls" ||
+            queryType == "hls" || queryType == "m3u8" ||
+            queryMime.contains("mpegurl") ||
             cleanPath.endsWith("/playlist.m3u") ||
             cleanPath.endsWith("/master.m3u") ||
             cleanPath.contains("/hlsplaylist") ||
@@ -448,15 +679,16 @@ object MediaExtractor {
                 userAgent = effectiveUa,
                 cookie = cookie,
                 customHeaders = capturedHeaders,
-                sourcePageUrl = pageUrl
+                sourcePageUrl = pageUrl,
+                detectionSource = "network"
             )
         }
 
-        // 3. MPEG-DASH .mpd manifests (Reddit, Facebook, Vimeo, YouTube, generic DASH players)
+        // 3. MPEG-DASH .mpd manifests (path-only or explicit query keys)
         val isDashUrl = ext == "mpd" ||
-            lower.contains(".mpd?") ||
-            lower.contains("format=dash") ||
-            lower.contains("dash+xml") ||
+            queryFormat == "dash" || queryFormat == "mpd" ||
+            queryType == "dash" ||
+            queryMime.contains("dash+xml") ||
             cleanPath.contains("/dashplaylist")
         if (isDashUrl) {
             return DetectedMediaItem(
@@ -472,33 +704,43 @@ object MediaExtractor {
                 userAgent = effectiveUa,
                 cookie = cookie,
                 customHeaders = capturedHeaders,
-                sourcePageUrl = pageUrl
+                sourcePageUrl = pageUrl,
+                detectionSource = "network"
             )
         }
 
-        // 4. Direct media extensions & known social/streaming CDNs (even without .mp4 extension!)
+        // 4. Direct media extensions & strict social/streaming CDNs (never thumbnails/images/JS!)
         val isMediaExt = ext in setOf("mp4", "webm", "m4v", "m4a", "mp3", "mov", "mkv", "avi", "flv", "aac", "flac", "wav", "ogg")
-        val isKnownVideoCdn = (lower.contains("tiktokcdn") || lower.contains("byteoversea") ||
-            lower.contains("fbcdn.net") || lower.contains("cdninstagram.com") ||
-            lower.contains("video.twimg.com") || lower.contains("v.redd.it") ||
-            lower.contains("vimeocdn.com") || lower.contains("vod-progressive.akamaized.net") ||
-            lower.contains("dmcdn.net") || lower.contains("cloudflarestream.com") ||
-            lower.contains("videodelivery.net") || lower.contains("bilivideo.com") ||
-            lower.contains("bilivideo.cn") || lower.contains("okcdn.ru")) &&
-            (lower.contains(".mp4") || lower.contains("mime_type=video") || lower.contains("video") ||
-                lower.contains("dash_") || lower.contains("audio") || lower.contains("play"))
-        val acceptHeader = requestHeaders.entries.firstOrNull { it.key.equals("Accept", true) }?.value.orEmpty().lowercase(Locale.US)
+        val pathLooksImageOrAsset = cleanPath.contains("/thumb") || cleanPath.contains("/poster") ||
+            cleanPath.contains("/cover") || cleanPath.contains("/avatar") ||
+            cleanPath.contains("/img/") || cleanPath.contains("/image/") ||
+            cleanPath.contains("/sprite") || cleanPath.contains("/preview")
+        val isKnownVideoCdn = !pathLooksImageOrAsset && (
+            lower.contains("tiktokcdn") || lower.contains("byteoversea") ||
+                lower.contains("fbcdn.net") || lower.contains("cdninstagram.com") ||
+                lower.contains("video.twimg.com") || lower.contains("v.redd.it") ||
+                lower.contains("vimeocdn.com") || lower.contains("vod-progressive.akamaized.net") ||
+                lower.contains("dmcdn.net") || lower.contains("cloudflarestream.com") ||
+                lower.contains("videodelivery.net") || lower.contains("bilivideo.com") ||
+                lower.contains("bilivideo.cn") || lower.contains("okcdn.ru")
+            ) && (
+            isMediaExt ||
+                queryMime.startsWith("video/") || queryMime.startsWith("audio/") ||
+                queryMimeType.startsWith("video/") || queryMimeType.startsWith("audio/") ||
+                cleanPath.contains("/video/") || cleanPath.contains("/dash_") ||
+                cleanPath.contains("/ext_tw_video/") || cleanPath.contains("videoplayback")
+            )
         val isVideoAccept = acceptHeader.startsWith("video/") || acceptHeader.startsWith("audio/")
 
         if (isMediaExt || isKnownVideoCdn || isVideoAccept) {
-            if (cleanPath.endsWith("/init.mp4") || lower.contains("_init.mp4")) return null
+            if (cleanPath.endsWith("/init.mp4") || cleanPath.contains("_init.mp4")) return null
             val cleanUrl = stripQueryParams(requestUrl, RANGE_NOISE_PARAMS)
             val isAudio = ext in setOf("mp3", "m4a", "aac", "flac", "wav", "ogg") ||
-                lower.contains("audio_") || lower.contains("mime=audio") || lower.contains("mime_type=audio") ||
+                cleanPath.contains("audio_") || queryMime.startsWith("audio/") || queryMimeType.startsWith("audio/") ||
                 acceptHeader.startsWith("audio/")
             val format = when {
                 ext == "webm" -> "WEBM"
-                ext == "m4a" || (isAudio && lower.contains("mp4")) -> "M4A"
+                ext == "m4a" || (isAudio && cleanPath.contains("mp4")) -> "M4A"
                 ext == "mp3" -> "MP3"
                 ext == "mkv" -> "MKV"
                 ext == "avi" -> "AVI"
@@ -531,12 +773,13 @@ object MediaExtractor {
                 userAgent = effectiveUa,
                 cookie = cookie,
                 customHeaders = capturedHeaders,
-                sourcePageUrl = pageUrl
+                sourcePageUrl = pageUrl,
+                detectionSource = "network"
             )
         }
 
         // 5. Direct downloadable archives/docs/APKs
-        if (ext in setOf("zip", "rar", "7z", "apk", "xapk", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "iso", "exe", "dmg", "bin", "tar", "gz")) {
+        if (ext in DOC_OR_ARCHIVE_EXTS) {
             val fileName = requestUrl.substringAfterLast('/').substringBefore('?').ifBlank { "file.$ext" }
             val docMime = if (ext == "pdf") "application/pdf" else "application/octet-stream"
             return DetectedMediaItem(
@@ -550,7 +793,8 @@ object MediaExtractor {
                 userAgent = effectiveUa,
                 cookie = cookie,
                 customHeaders = capturedHeaders,
-                sourcePageUrl = pageUrl
+                sourcePageUrl = pageUrl,
+                detectionSource = "network"
             )
         }
 
@@ -608,6 +852,8 @@ object MediaExtractor {
                 } else {
                     emptyMap()
                 }
+                val sourceTag = obj.optString("source").trim().lowercase(Locale.US).ifBlank { "js_scan" }
+                val isHighConfidenceHook = sourceTag == "hook_ct" || sourceTag == "hook_manifest"
                 val format = when {
                     (isHls || isDash) && isAudio -> "M4A"
                     isHls || isDash -> "MP4"
@@ -645,7 +891,10 @@ object MediaExtractor {
                         companionAudioMime = companionAudioMime,
                         companionAudioSize = companionAudioSize,
                         companionAudioUserAgent = if (companionAudioUrl != null) userAgent else null,
-                        sourcePageUrl = pageUrl
+                        sourcePageUrl = pageUrl,
+                        isVerifiedStream = isHighConfidenceHook,
+                        verificationStatus = if (isHighConfidenceHook) MediaVerificationStatus.VERIFIED else MediaVerificationStatus.PENDING,
+                        detectionSource = sourceTag
                     )
                 )
             }
@@ -859,15 +1108,27 @@ object MediaExtractor {
                 userAgent = dashItem.userAgent,
                 referer = dashItem.referer,
                 cookie = dashItem.cookie,
+                retryOnNonMediaBlock = true,
                 customHeaders = dashItem.customHeaders
             ).use { resp ->
                 if (!resp.isSuccessful) return@use emptyList()
-                val xml = resp.body?.string().orEmpty()
-                if (!xml.contains("<MPD", ignoreCase = true)) return@use emptyList()
+                val xmlBytes = readBoundedBytes(resp, 1024 * 1024)
+                if (isHtmlBytes(xmlBytes) || isRealImageBytes(xmlBytes) || !isDashManifestBytes(xmlBytes)) {
+                    return@use emptyList()
+                }
+                val xml = String(xmlBytes, Charsets.UTF_8)
+                val hasDrm = xml.contains("ContentProtection", ignoreCase = true) &&
+                    !xml.contains("clearkey", ignoreCase = true)
                 parseDashMpdXml(
                     xml = xml,
                     baseUrl = URL(resp.request.url.toString()),
-                    dashItem = dashItem.copy(contentLength = -1L, isEstimatedSize = false)
+                    dashItem = dashItem.copy(
+                        contentLength = -1L,
+                        isEstimatedSize = false,
+                        hasUnsupportedDrm = hasDrm,
+                        isVerifiedStream = true,
+                        verificationStatus = MediaVerificationStatus.VERIFIED
+                    )
                 )
             }
         }.getOrDefault(emptyList())
@@ -933,14 +1194,56 @@ object MediaExtractor {
 
     fun parseIsoDurationSeconds(iso: String?): Long = PlaylistParser.parseIsoDurationSeconds(iso)
 
+    private fun readBoundedBytes(resp: okhttp3.Response, maxBytes: Int): ByteArray {
+        val stream = resp.body?.byteStream() ?: return ByteArray(0)
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(minOf(8192, maxBytes))
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val r = stream.read(buf, 0, toRead)
+            if (r == -1) break
+            out.write(buf, 0, r)
+            total += r
+        }
+        return out.toByteArray()
+    }
+
     /**
-     * Probes an individual DetectedMediaItem for accurate Content-Length,
-     * hidden HLS/DASH Content-Type, or HLS total duration (#EXTINF sum).
+     * Strict HTTP + magic-byte verification gate executed before displaying sniffed media links.
+     * Rejects HTML error pages, JSON payloads, real images, tiny tracking pixels, and empty/broken playlists,
+     * while accurately rescuing disguised HLS (#EXTM3U), DASH (<MPD), and fake-PNG-wrapped MPEG-TS streams.
      */
-    suspend fun probeMediaMetadata(
+    suspend fun verifyAndProbeMedia(
         client: OkHttpClient,
-        item: DetectedMediaItem
-    ): DetectedMediaItem = withContext(Dispatchers.IO) {
+        item: DetectedMediaItem,
+        allowReclassify: Boolean = true
+    ): MediaProbeOutcome = withContext(Dispatchers.IO) {
+        if (item.extractAudioFromVideo) {
+            return@withContext MediaProbeOutcome.Verified(
+                item.copy(verificationStatus = MediaVerificationStatus.VERIFIED)
+            )
+        }
+        if (isLikelyJunkMediaUrl(item.url)) {
+            return@withContext MediaProbeOutcome.Rejected("Junk/ad/preview URL")
+        }
+
+        // googlevideo.com fallback links
+        if (isGoogleVideoPlaybackUrl(item.url)) {
+            val clen = extractGoogleVideoContentLength(item.url).takeIf { it > 0L } ?: item.contentLength
+            if (clen in 1L..50_000L) {
+                return@withContext MediaProbeOutcome.Rejected("Tiny googlevideo chunk")
+            }
+            return@withContext MediaProbeOutcome.Verified(
+                item.copy(
+                    contentLength = clen,
+                    isVerifiedStream = true,
+                    verificationStatus = MediaVerificationStatus.VERIFIED
+                )
+            )
+        }
+
+        // 1. Verify HLS playlist (master or media) + sample 1 segment to block fake HTML/PNG segments
         if (item.isHls) {
             return@withContext runCatching {
                 executeWithHeaderFallback(
@@ -949,106 +1252,384 @@ object MediaExtractor {
                     userAgent = item.userAgent,
                     referer = item.referer,
                     cookie = item.cookie,
+                    retryOnNonMediaBlock = true,
                     customHeaders = item.customHeaders
                 ).use { resp ->
-                    if (!resp.isSuccessful) return@use item
-                    val text = resp.body?.string().orEmpty()
-                    if (!PlaylistParser.isHlsPlaylist(text)) return@use item
-                    val dur = PlaylistParser.parseHlsDurationSeconds(text).takeIf { it > 0L } ?: item.durationSeconds
-                    val estSize = when {
-                        item.contentLength > 0L && !item.isEstimatedSize && item.contentLength > 100_000L -> item.contentLength
-                        item.bitrateBps > 0L && dur > 0L -> (item.bitrateBps * dur) / 8L
-                        !PlaylistParser.isMasterHlsPlaylist(text) -> estimateHlsMediaPlaylistSizeBytes(
-                            client, text, URL(resp.request.url.toString()), item
-                        )
-                        else -> -1L
+                    if (!resp.isSuccessful) {
+                        return@use MediaProbeOutcome.Rejected("HLS HTTP ${resp.code}")
                     }
-                    item.copy(
-                        durationSeconds = dur,
-                        contentLength = estSize,
-                        isEstimatedSize = estSize > 0L
-                    )
-                }
-            }.getOrDefault(item)
-        }
-
-        if (item.isDash) return@withContext item
-        if (item.contentLength > 0L) return@withContext item
-
-        val probeResult = LinkProbe(client).probe(
-            url = item.url,
-            userAgent = item.userAgent,
-            referer = item.referer,
-            cookie = item.cookie,
-            suggestedFileName = item.suggestedFileName,
-            suggestedMimeType = item.mimeType,
-            customHeaders = item.customHeaders
-        )
-        if (probeResult.isSuccess) {
-            val probedMime = probeResult.mimeType.lowercase(Locale.US)
-            val discoveredHls = probedMime.contains("mpegurl")
-            val discoveredDash = !discoveredHls && probedMime.contains("dash+xml")
-            if (discoveredHls || discoveredDash) {
-                // Never keep the tiny text manifest size (e.g. 500 bytes) as the video file size
-                return@withContext item.copy(
-                    contentLength = -1L,
-                    isEstimatedSize = false,
-                    mimeType = probeResult.mimeType.ifBlank { item.mimeType },
-                    isHls = discoveredHls,
-                    isDash = discoveredDash,
-                    qualityLabel = if (discoveredHls) "HLS Stream" else "DASH Stream"
-                )
-            }
-            if (probedMime.startsWith("text/") || probedMime.contains("html") ||
-                probedMime.contains("json") || probedMime.startsWith("image/")
-            ) {
-                return@withContext item
-            }
-            item.copy(
-                contentLength = if (probeResult.contentLength > 0L) probeResult.contentLength else item.contentLength,
-                isEstimatedSize = if (probeResult.contentLength > 0L) false else item.isEstimatedSize,
-                mimeType = probeResult.mimeType.ifBlank { item.mimeType }
-            )
-        } else {
-            // Also check disguised streams directly when LinkProbe got image/* or text/*
-            val err = probeResult.errorMessage.orEmpty()
-            if (err.contains("image/", true) || err.contains("text/", true) || err.contains("octet-stream", true)) {
-                val sniffed = runCatching {
-                    executeWithHeaderFallback(
-                        client = client,
-                        url = item.url,
-                        userAgent = item.userAgent,
-                        referer = item.referer,
-                        cookie = item.cookie,
-                        extraHeaders = mapOf("Range" to "bytes=0-4095"),
-                        customHeaders = item.customHeaders
-                    ).use { resp ->
-                        if (!resp.isSuccessful && resp.code != 206) return@use null
-                        val sample = resp.peekBody(4096L).bytes()
-                        when {
-                            isHlsPlaylistBytes(sample) -> item.copy(
-                                contentLength = -1L,
-                                isEstimatedSize = false,
-                                mimeType = "application/vnd.apple.mpegurl",
-                                isHls = true,
-                                isDash = false,
-                                qualityLabel = "HLS Stream"
-                            )
-                            isDashManifestBytes(sample) -> item.copy(
-                                contentLength = -1L,
-                                isEstimatedSize = false,
-                                mimeType = "application/dash+xml",
+                    val fetchedUrl = resp.request.url.toString()
+                    val payload = readBoundedBytes(resp, 1024 * 1024)
+                    if (payload.isEmpty()) {
+                        return@use MediaProbeOutcome.Rejected("Empty HLS response")
+                    }
+                    if (allowReclassify && isVideoOrAudioContainerMagic(payload) && !isHlsPlaylistBytes(payload)) {
+                        val contentLen = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                        if (contentLen in 1L..50_000L) {
+                            return@use MediaProbeOutcome.Rejected("Tiny fake media")
+                        }
+                        return@use MediaProbeOutcome.Verified(
+                            item.copy(
+                                url = fetchedUrl,
                                 isHls = false,
-                                isDash = true,
-                                qualityLabel = "DASH Stream"
+                                isDash = false,
+                                mimeType = "video/mp4",
+                                contentLength = contentLen.takeIf { it > 0L } ?: item.contentLength,
+                                isEstimatedSize = false,
+                                isVerifiedStream = true,
+                                verificationStatus = MediaVerificationStatus.VERIFIED
                             )
-                            else -> null
+                        )
+                    }
+                    if (isHtmlBytes(payload) || isJsonBytes(payload) || isRealImageBytes(payload)) {
+                        return@use MediaProbeOutcome.Rejected("HLS returned HTML/image/JSON")
+                    }
+                    if (!isHlsPlaylistBytes(payload)) {
+                        return@use MediaProbeOutcome.Rejected("Not a valid #EXTM3U playlist")
+                    }
+                    val text = String(payload, Charsets.UTF_8)
+                    val baseUrl = URL(fetchedUrl)
+
+                    if (PlaylistParser.isMasterHlsPlaylist(text)) {
+                        val rawVariants = parseHlsMasterVariants(
+                            text = text,
+                            baseUrl = baseUrl,
+                            hlsItem = item.copy(
+                                url = fetchedUrl,
+                                contentLength = -1L,
+                                isEstimatedSize = false,
+                                isVerifiedStream = true,
+                                verificationStatus = MediaVerificationStatus.VERIFIED
+                            )
+                        )
+                        if (rawVariants.isEmpty()) {
+                            return@use MediaProbeOutcome.Rejected("Empty HLS master variants")
+                        }
+                        val enriched = enrichHlsVariantsWithDuration(client, rawVariants, item)
+                            .map { it.copy(isVerifiedStream = true, verificationStatus = MediaVerificationStatus.VERIFIED) }
+                        val firstDur = enriched.firstOrNull { it.durationSeconds > 0L }?.durationSeconds ?: -1L
+                        return@use MediaProbeOutcome.Verified(
+                            item = item.copy(
+                                url = fetchedUrl,
+                                durationSeconds = firstDur.takeIf { it > 0L } ?: item.durationSeconds,
+                                isVerifiedStream = true,
+                                verificationStatus = MediaVerificationStatus.VERIFIED
+                            ),
+                            expandedVariants = enriched
+                        )
+                    }
+
+                    // Media playlist: first try discovering a parent master playlist for multi-quality options
+                    for (candidateMaster in inferCandidateMasterHlsUrls(fetchedUrl)) {
+                        val masterOutcome = runCatching {
+                            executeWithHeaderFallback(
+                                client = client,
+                                url = candidateMaster,
+                                userAgent = item.userAgent,
+                                referer = item.referer,
+                                cookie = item.cookie,
+                                retryOnNonMediaBlock = true,
+                                customHeaders = item.customHeaders
+                            ).use { mResp ->
+                                if (!mResp.isSuccessful) return@use null
+                                val mBytes = readBoundedBytes(mResp, 512 * 1024)
+                                if (!isHlsPlaylistBytes(mBytes)) return@use null
+                                val mText = String(mBytes, Charsets.UTF_8)
+                                if (!PlaylistParser.isMasterHlsPlaylist(mText)) return@use null
+                                URL(mResp.request.url.toString()) to mText
+                            }
+                        }.getOrNull()
+                        if (masterOutcome != null) {
+                            val variants = parseHlsMasterVariants(
+                                text = masterOutcome.second,
+                                baseUrl = masterOutcome.first,
+                                hlsItem = item.copy(
+                                    url = masterOutcome.first.toString(),
+                                    contentLength = -1L,
+                                    isEstimatedSize = false,
+                                    isVerifiedStream = true,
+                                    verificationStatus = MediaVerificationStatus.VERIFIED
+                                )
+                            )
+                            if (variants.isNotEmpty()) {
+                                val enriched = enrichHlsVariantsWithDuration(client, variants, item)
+                                    .map { it.copy(isVerifiedStream = true, verificationStatus = MediaVerificationStatus.VERIFIED) }
+                                return@use MediaProbeOutcome.Verified(
+                                    item = item.copy(
+                                        url = masterOutcome.first.toString(),
+                                        isVerifiedStream = true,
+                                        verificationStatus = MediaVerificationStatus.VERIFIED
+                                    ),
+                                    expandedVariants = enriched
+                                )
+                            }
                         }
                     }
-                }.getOrNull()
-                if (sniffed != null) return@withContext sniffed
+
+                    val parsedMedia = PlaylistParser.parseHlsMediaPlaylist(text, fetchedUrl)
+                    val realSegs = parsedMedia.segments.filter { !it.isInitMap }
+                    if (realSegs.isEmpty()) {
+                        return@use MediaProbeOutcome.Rejected("HLS playlist has no segments")
+                    }
+
+                    // Sample 1 segment to verify server does not return HTML/real PNG error payloads
+                    val sampleSeg = realSegs[if (realSegs.size >= 3) 1 else 0]
+                    val rangeHeader = if (sampleSeg.byteRange != null) {
+                        val end = minOf(sampleSeg.byteRange.start + 4095L, sampleSeg.byteRange.endInclusive)
+                        "bytes=${sampleSeg.byteRange.start}-$end"
+                    } else {
+                        "bytes=0-4095"
+                    }
+                    var segTotalBytes = -1L
+                    val segCheck = runCatching {
+                        executeWithHeaderFallback(
+                            client = client,
+                            url = sampleSeg.url,
+                            userAgent = item.userAgent,
+                            referer = item.referer,
+                            cookie = item.cookie,
+                            extraHeaders = mapOf("Range" to rangeHeader),
+                            retryOnNonMediaBlock = sampleSeg.keyUrl == null,
+                            customHeaders = item.customHeaders
+                        ).use { sResp ->
+                            if (!sResp.isSuccessful && sResp.code != 206) {
+                                return@use if (sResp.code in setOf(404, 410)) {
+                                    MediaProbeOutcome.Rejected("HLS segment HTTP ${sResp.code}")
+                                } else null
+                            }
+                            val sCt = sResp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                            val fromRange = sResp.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                            segTotalBytes = if (fromRange > 0L) fromRange
+                            else sResp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 1L } ?: -1L
+                            val sBytes = readBoundedBytes(sResp, 4096)
+                            if (sBytes.isNotEmpty()) {
+                                if (isHtmlBytes(sBytes) || sCt.contains("text/html")) {
+                                    return@use MediaProbeOutcome.Rejected("HLS segment returned HTML")
+                                }
+                                if (sampleSeg.keyUrl == null) {
+                                    if (isRealImageBytes(sBytes) || isJsonBytes(sBytes)) {
+                                        return@use MediaProbeOutcome.Rejected("HLS segment returned real image/JSON")
+                                    }
+                                }
+                            }
+                            null
+                        }
+                    }.getOrNull()
+                    if (segCheck is MediaProbeOutcome.Rejected) {
+                        return@use segCheck
+                    }
+
+                    val dur = parsedMedia.totalDurationSeconds.takeIf { it > 0L } ?: item.durationSeconds
+                    val estBytes = when {
+                        sampleSeg.byteRange != null -> realSegs.sumOf { it.byteRange?.length ?: sampleSeg.byteRange.length }
+                        segTotalBytes > 0L -> segTotalBytes * realSegs.size
+                        item.bitrateBps > 0L && dur > 0L -> (item.bitrateBps * dur) / 8L
+                        else -> -1L
+                    }
+                    val isShort = parsedMedia.totalDurationSeconds in 1L..25L && realSegs.size <= 4
+                    val qualityGuess = guessQualityFromUrl(fetchedUrl, item.isAudioOnly)
+                    MediaProbeOutcome.Verified(
+                        item.copy(
+                            url = fetchedUrl,
+                            durationSeconds = dur,
+                            qualityLabel = if (qualityGuess.second > 0) qualityGuess.first else item.qualityLabel,
+                            resolutionHeight = if (qualityGuess.second > 0) qualityGuess.second else item.resolutionHeight,
+                            contentLength = if (estBytes > 0L) estBytes else -1L,
+                            isEstimatedSize = estBytes > 0L,
+                            isEncryptedAes128 = parsedMedia.isEncryptedAes128,
+                            hasUnsupportedDrm = parsedMedia.hasUnsupportedDrm,
+                            isShortClip = isShort,
+                            isVerifiedStream = true,
+                            verificationStatus = MediaVerificationStatus.VERIFIED
+                        )
+                    )
+                }
+            }.getOrElse { MediaProbeOutcome.Rejected(it.message ?: "HLS probe error") }
+        }
+
+        // 2. Verify DASH manifest (.mpd)
+        if (item.isDash) {
+            if (item.url.contains("#dash_rep=")) {
+                return@withContext MediaProbeOutcome.Verified(
+                    item.copy(isVerifiedStream = true, verificationStatus = MediaVerificationStatus.VERIFIED)
+                )
             }
-            item
+            val variants = expandDashManifest(client, item)
+            return@withContext if (variants.isNotEmpty()) {
+                val firstDur = variants.firstOrNull { it.durationSeconds > 0L }?.durationSeconds ?: item.durationSeconds
+                MediaProbeOutcome.Verified(
+                    item = item.copy(
+                        durationSeconds = firstDur,
+                        isVerifiedStream = true,
+                        verificationStatus = MediaVerificationStatus.VERIFIED
+                    ),
+                    expandedVariants = variants
+                )
+            } else {
+                MediaProbeOutcome.Rejected("Invalid or empty DASH manifest")
+            }
+        }
+
+        // 3. Verify Direct Video / Audio / Archive / Document via Range GET 0-4095
+        val cleanPath = item.url.lowercase(Locale.US).substringBefore('?').substringBefore('#')
+        val ext = cleanPath.substringAfterLast('.', "")
+        val isDocOrArchive = ext in DOC_OR_ARCHIVE_EXTS ||
+            item.format.uppercase(Locale.US) in DOC_OR_ARCHIVE_EXTS.map { it.uppercase(Locale.US) }.toSet() ||
+            item.mimeType.equals("application/pdf", true)
+        val expectsMedia = !isDocOrArchive && (
+            item.mimeType.startsWith("video/", true) ||
+                item.mimeType.startsWith("audio/", true) ||
+                item.format.uppercase(Locale.US) in setOf("MP4", "M4V", "MKV", "MOV", "AVI", "FLV", "WEBM", "MP3", "M4A", "AAC", "FLAC", "WAV", "OGG")
+            )
+
+        return@withContext runCatching {
+            var resp = executeWithHeaderFallback(
+                client = client,
+                url = item.url,
+                userAgent = item.userAgent,
+                referer = item.referer,
+                cookie = item.cookie,
+                extraHeaders = mapOf("Range" to "bytes=0-4095"),
+                retryOnNonMediaBlock = expectsMedia,
+                customHeaders = item.customHeaders
+            )
+            if (resp.code == 405) {
+                resp.close()
+                val headReq = Request.Builder()
+                    .url(item.url)
+                    .head()
+                    .apply {
+                        RequestHeadersUtil.applyHeaders(
+                            builder = this,
+                            userAgent = item.userAgent?.takeIf { it.isNotBlank() } ?: LinkProbe.DEFAULT_USER_AGENT,
+                            referer = item.referer,
+                            cookie = item.cookie,
+                            customHeaders = item.customHeaders
+                        )
+                    }
+                    .build()
+                resp = client.newCall(headReq).execute()
+            }
+            resp.use { r ->
+                if (!r.isSuccessful && r.code != 206) {
+                    return@use MediaProbeOutcome.Rejected("HTTP ${r.code}")
+                }
+                val resolvedUrl = r.request.url.toString()
+                val respMime = r.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.US).orEmpty()
+                val disposition = r.header("Content-Disposition").orEmpty()
+                val isAttachment = disposition.contains("attachment", ignoreCase = true)
+                val fromRange = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                val headerLen = r.header("Content-Length")?.toLongOrNull() ?: -1L
+                val totalBytes = if (fromRange > 0L) fromRange else headerLen
+                val sample = if (r.request.method.equals("HEAD", true)) ByteArray(0) else readBoundedBytes(r, 4096)
+
+                if (allowReclassify && (respMime.contains("mpegurl") || isHlsPlaylistBytes(sample))) {
+                    return@use verifyAndProbeMedia(
+                        client = client,
+                        item = item.copy(
+                            url = resolvedUrl,
+                            contentLength = -1L,
+                            isEstimatedSize = false,
+                            mimeType = "application/vnd.apple.mpegurl",
+                            isHls = true,
+                            isDash = false,
+                            qualityLabel = "HLS Stream"
+                        ),
+                        allowReclassify = false
+                    )
+                }
+                if (allowReclassify && (respMime.contains("dash+xml") || isDashManifestBytes(sample))) {
+                    return@use verifyAndProbeMedia(
+                        client = client,
+                        item = item.copy(
+                            url = resolvedUrl,
+                            contentLength = -1L,
+                            isEstimatedSize = false,
+                            mimeType = "application/dash+xml",
+                            isHls = false,
+                            isDash = true,
+                            qualityLabel = "DASH Stream"
+                        ),
+                        allowReclassify = false
+                    )
+                }
+
+                if (isDocOrArchive || isAttachment) {
+                    if (isHtmlBytes(sample) || respMime.contains("text/html") || respMime.contains("text/css")) {
+                        return@use MediaProbeOutcome.Rejected("File link returned HTML ($respMime)")
+                    }
+                    if (isRealImageBytes(sample) && !isAttachment) {
+                        return@use MediaProbeOutcome.Rejected("File link returned image ($respMime)")
+                    }
+                    val validDoc = isAttachment ||
+                        isArchiveOrDocMagic(ext, sample) ||
+                        (!respMime.startsWith("text/") && !respMime.startsWith("image/") && totalBytes != 0L)
+                    if (!validDoc) {
+                        return@use MediaProbeOutcome.Rejected("Not a valid downloadable file ($respMime)")
+                    }
+                    return@use MediaProbeOutcome.Verified(
+                        item.copy(
+                            url = resolvedUrl,
+                            contentLength = if (totalBytes > 0L) totalBytes else item.contentLength,
+                            isEstimatedSize = if (totalBytes > 0L) false else item.isEstimatedSize,
+                            mimeType = respMime.ifBlank { item.mimeType },
+                            isVerifiedStream = true,
+                            verificationStatus = MediaVerificationStatus.VERIFIED
+                        )
+                    )
+                }
+
+                // Video / Audio strict validation (even when Content-Type lies!)
+                if (isHtmlBytes(sample) || isJsonBytes(sample) || isRealImageBytes(sample) ||
+                    respMime.contains("text/html") || respMime.contains("text/css") ||
+                    respMime.contains("javascript") || respMime.contains("json")
+                ) {
+                    return@use MediaProbeOutcome.Rejected("Returned HTML/image/JSON ($respMime)")
+                }
+                val minBytes = if (item.isAudioOnly) 20_000L else 50_000L
+                if (totalBytes in 0L until minBytes) {
+                    return@use MediaProbeOutcome.Rejected("Tiny media payload ($totalBytes bytes)")
+                }
+                val isSuspiciousMime = respMime.startsWith("image/") || respMime.startsWith("text/")
+                val hasMediaMagic = isVideoOrAudioContainerMagic(sample)
+                val accepted = hasMediaMagic ||
+                    (!isSuspiciousMime && (respMime.startsWith("video/") || respMime.startsWith("audio/")) &&
+                        (totalBytes < 0L || totalBytes >= minBytes))
+                if (!accepted) {
+                    return@use MediaProbeOutcome.Rejected("Unrecognized media payload ($respMime)")
+                }
+                val normalizedMime = if (isSuspiciousMime) {
+                    if (item.isAudioOnly) "audio/mp4" else "video/mp4"
+                } else {
+                    respMime.ifBlank { item.mimeType }
+                }
+                val isShort = !item.isAudioOnly && item.durationSeconds in 1L..25L
+                MediaProbeOutcome.Verified(
+                    item.copy(
+                        url = resolvedUrl,
+                        contentLength = if (totalBytes > 0L) totalBytes else item.contentLength,
+                        isEstimatedSize = if (totalBytes > 0L) false else item.isEstimatedSize,
+                        mimeType = normalizedMime,
+                        isShortClip = isShort,
+                        isVerifiedStream = true,
+                        verificationStatus = MediaVerificationStatus.VERIFIED
+                    )
+                )
+            }
+        }.getOrElse { MediaProbeOutcome.Rejected(it.message ?: "Probe failed") }
+    }
+
+    /**
+     * Probes an individual DetectedMediaItem for accurate Content-Length,
+     * hidden HLS/DASH Content-Type, or HLS total duration (#EXTINF sum).
+     */
+    suspend fun probeMediaMetadata(
+        client: OkHttpClient,
+        item: DetectedMediaItem
+    ): DetectedMediaItem = withContext(Dispatchers.IO) {
+        when (val outcome = verifyAndProbeMedia(client, item)) {
+            is MediaProbeOutcome.Verified -> outcome.item
+            is MediaProbeOutcome.Rejected -> item.copy(verificationStatus = MediaVerificationStatus.REJECTED)
         }
     }
 

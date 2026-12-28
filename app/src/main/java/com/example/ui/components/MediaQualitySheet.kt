@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,6 +75,8 @@ private enum class MediaSheetFilter {
 fun MediaQualitySheet(
     mediaItems: List<DetectedMediaItem>,
     isExtracting: Boolean = false,
+    verifyingCount: Int = 0,
+    filteredJunkCount: Int = 0,
     onQuickDownload: (DetectedMediaItem) -> Unit,
     onCustomizeDownload: (DetectedMediaItem) -> Unit,
     onRescanPage: () -> Unit,
@@ -145,6 +149,63 @@ fun MediaQualitySheet(
                 }
             }
 
+            if (verifyingCount > 0 || filteredJunkCount > 0) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (verifyingCount > 0) {
+                        Surface(
+                            color = CobaltBright.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("media_verifying_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = CobaltBright,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = String.format(strings.verifyingMediaStatus, verifyingCount),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CobaltBright
+                                )
+                            }
+                        }
+                    }
+                    if (filteredJunkCount > 0) {
+                        Surface(
+                            color = AmberWarning.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("media_filtered_junk_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Verified,
+                                    contentDescription = null,
+                                    tint = AmberWarning,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = String.format(strings.filteredJunkBadge, filteredJunkCount),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberWarning
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (mediaItems.isNotEmpty() && (videoCount > 0 || audioCount > 0)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -210,10 +271,14 @@ fun MediaQualitySheet(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (isExtracting) {
+                        if (isExtracting || verifyingCount > 0) {
                             CircularProgressIndicator(modifier = Modifier.size(32.dp))
                             Text(
-                                text = strings.msgYoutubeExtracting,
+                                text = if (verifyingCount > 0) {
+                                    String.format(strings.verifyingMediaStatus, verifyingCount)
+                                } else {
+                                    strings.msgYoutubeExtracting
+                                },
                                 style = MaterialTheme.typography.titleSmall
                             )
                         } else {
@@ -438,6 +503,92 @@ private fun MediaQualityRow(
                                 color = EmeraldSpeedBright
                             )
                         }
+                    }
+                }
+                if (item.isVerifiedStream) {
+                    Surface(
+                        color = EmeraldSpeedBright.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Verified,
+                                contentDescription = null,
+                                tint = EmeraldSpeedBright,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = strings.verifiedMediaBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = EmeraldSpeedBright
+                            )
+                        }
+                    }
+                }
+                if (item.isEncryptedAes128) {
+                    Surface(
+                        color = AmberWarning.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = AmberWarning,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = strings.encryptedAes128Badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberWarning
+                            )
+                        }
+                    }
+                }
+                if (item.hasUnsupportedDrm) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = strings.drmUnsupportedBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+                if (item.isShortClip) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = strings.shortClipBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
                 item.contextBadges.forEach { badge ->

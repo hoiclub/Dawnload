@@ -147,6 +147,8 @@ fun BrowserScreen(
     history: List<BrowserHistoryEntity>,
     detectedMedia: List<DetectedMediaItem>,
     isExtractingMedia: Boolean = false,
+    verifyingMediaCount: Int = 0,
+    filteredJunkCount: Int = 0,
     autoSniffEnabled: Boolean,
     adBlockEnabled: Boolean,
     recaptureTargetTask: DownloadEntity? = null,
@@ -753,7 +755,7 @@ fun BrowserScreen(
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.testTag("browser_media_download_fab")
             ) {
-                if (isExtractingMedia && detectedMedia.isEmpty()) {
+                if ((isExtractingMedia || verifyingMediaCount > 0) && detectedMedia.isEmpty()) {
                     CircularProgressIndicator(
                         color = MaterialTheme.colorScheme.onPrimary,
                         strokeWidth = 2.dp,
@@ -784,6 +786,8 @@ fun BrowserScreen(
         MediaQualitySheet(
             mediaItems = detectedMedia,
             isExtracting = isExtractingMedia,
+            verifyingCount = verifyingMediaCount,
+            filteredJunkCount = filteredJunkCount,
             onQuickDownload = { item ->
                 if (recaptureTargetTask != null) {
                     showQualitySheet = false

@@ -8,6 +8,7 @@ import com.example.util.UrlExtractor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -769,5 +770,223 @@ class ExampleUnitTest {
         assertFalse(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(403))
         assertFalse(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(404))
     }
+
+    @Test
+    fun `magic byte detectors separate html json images media and archives accurately`() {
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte(), ' '.code.toByte(), '\n'.code.toByte())
+        val mp4Head = byteArrayOf(0x00, 0x00, 0x00, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        val hlsHead = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n".toByteArray(Charsets.UTF_8)
+        val dashHead = "<?xml version=\"1.0\"?><MPD mediaPresentationDuration=\"PT30S\"></MPD>".toByteArray(Charsets.UTF_8)
+
+        // HTML (including BOM + whitespace and Cloudflare challenge)
+        assertTrue(MediaExtractor.isHtmlBytes("<!doctype html><html><body>Hi</body></html>".toByteArray(Charsets.UTF_8)))
+        assertTrue(MediaExtractor.isHtmlBytes(bom + "<html><head></head></html>".toByteArray(Charsets.UTF_8)))
+        assertTrue(MediaExtractor.isHtmlBytes("Attention Required! | Cloudflare".toByteArray(Charsets.UTF_8)))
+        assertFalse(MediaExtractor.isHtmlBytes(mp4Head))
+        assertFalse(MediaExtractor.isHtmlBytes(hlsHead))
+
+        // DASH rejects HTML pages that mention <mpd
+        assertTrue(MediaExtractor.isDashManifestBytes(dashHead))
+        assertFalse(MediaExtractor.isDashManifestBytes("<html><body><mpd>fake</mpd></body></html>".toByteArray(Charsets.UTF_8)))
+
+        // JSON error payloads
+        assertTrue(MediaExtractor.isJsonBytes("""{"error":"forbidden"}""".toByteArray(Charsets.UTF_8)))
+        assertTrue(MediaExtractor.isJsonBytes(bom + """[{"code":403}]""".toByteArray(Charsets.UTF_8)))
+        assertFalse(MediaExtractor.isJsonBytes(mp4Head))
+        assertFalse(MediaExtractor.isJsonBytes(hlsHead))
+        assertFalse(MediaExtractor.isJsonBytes(dashHead))
+
+        // Real images vs disguised fake-PNG MPEG-TS
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + ByteArray(600) { 0x11 }
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        val gif = "GIF89a\u0001\u0000".toByteArray(Charsets.ISO_8859_1)
+        val webp = "RIFF\u0020\u0000\u0000\u0000WEBP".toByteArray(Charsets.ISO_8859_1)
+        val bmp = byteArrayOf('B'.code.toByte(), 'M'.code.toByte(), 0x36, 0x00, 0x00, 0x00)
+        val ico = byteArrayOf(0x00, 0x00, 0x01, 0x00, 0x01, 0x00)
+        val svg = """<svg xmlns="http://www.w3.org/2000/svg"></svg>""".toByteArray(Charsets.UTF_8)
+        assertTrue(MediaExtractor.isRealImageBytes(png))
+        assertTrue(MediaExtractor.isRealImageBytes(jpeg))
+        assertTrue(MediaExtractor.isRealImageBytes(gif))
+        assertTrue(MediaExtractor.isRealImageBytes(webp))
+        assertTrue(MediaExtractor.isRealImageBytes(bmp))
+        assertTrue(MediaExtractor.isRealImageBytes(ico))
+        assertTrue(MediaExtractor.isRealImageBytes(svg))
+
+        // Fake PNG header followed by 4 x 188-byte MPEG-TS packets must NOT be treated as real image
+        val fakePngTs = ByteArray(70 + 4 * 188) { 0x22 }
+        fakePngTs[0] = 0x89.toByte()
+        fakePngTs[1] = 0x50
+        fakePngTs[2] = 0x4E
+        fakePngTs[3] = 0x47
+        for (pkt in 0 until 4) {
+            fakePngTs[70 + pkt * 188] = 0x47
+        }
+        assertFalse(MediaExtractor.isRealImageBytes(fakePngTs))
+
+        // Video & audio container magic
+        val webm = byteArrayOf(0x1A.toByte(), 0x45.toByte(), 0xDF.toByte(), 0xA3.toByte(), 0x01, 0x00)
+        val avi = "RIFF\u0020\u0000\u0000\u0000AVI ".toByteArray(Charsets.ISO_8859_1)
+        val wav = "RIFF\u0020\u0000\u0000\u0000WAVE".toByteArray(Charsets.ISO_8859_1)
+        val flv = byteArrayOf('F'.code.toByte(), 'L'.code.toByte(), 'V'.code.toByte(), 0x01)
+        val id3 = byteArrayOf('I'.code.toByte(), 'D'.code.toByte(), '3'.code.toByte(), 0x04)
+        val ogg = "OggS\u0000\u0002".toByteArray(Charsets.ISO_8859_1)
+        val flac = "fLaC\u0000\u0000".toByteArray(Charsets.ISO_8859_1)
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(mp4Head))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(webm))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(avi))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(wav))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(flv))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(id3))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(ogg))
+        assertTrue(MediaExtractor.isVideoOrAudioContainerMagic(flac))
+        assertFalse(MediaExtractor.isVideoOrAudioContainerMagic(png))
+        assertFalse(MediaExtractor.isVideoOrAudioContainerMagic("<html>".toByteArray(Charsets.UTF_8)))
+
+        // Archive and document magic
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("pdf", "%PDF-1.7\n".toByteArray(Charsets.US_ASCII)))
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("zip", byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 0x03, 0x04)))
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("apk", byteArrayOf('P'.code.toByte(), 'K'.code.toByte(), 0x03, 0x04)))
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("rar", "Rar!\u001A\u0007".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("7z", byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)))
+        assertTrue(MediaExtractor.isArchiveOrDocMagic("gz", byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00)))
+        assertFalse(MediaExtractor.isArchiveOrDocMagic("pdf", "<html>not pdf</html>".toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun `classified urls reject non media fetch dest accept redirects and preview assets`() {
+        // Sec-Fetch-Dest filter
+        assertTrue(MediaExtractor.isBlockedSecFetchDest(mapOf("Sec-Fetch-Dest" to "image")))
+        assertTrue(MediaExtractor.isBlockedSecFetchDest(mapOf("sec-fetch-dest" to "document")))
+        assertTrue(MediaExtractor.isBlockedSecFetchDest(mapOf("Sec-Fetch-Dest" to "script")))
+        assertFalse(MediaExtractor.isBlockedSecFetchDest(mapOf("Sec-Fetch-Dest" to "video")))
+        assertFalse(MediaExtractor.isBlockedSecFetchDest(mapOf("Sec-Fetch-Dest" to "empty")))
+
+        // Ad / preview path filter
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/ads/video.mp4"))
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/preroll/intro.mp4"))
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/poster/ep01.mp4"))
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/thumb/ep01.mp4"))
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/sprite/sheet.mp4"))
+        assertTrue(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/trailer/movie.mp4"))
+        assertFalse(MediaExtractor.isLikelyAdOrPreviewUrl("https://cdn.example.org/movies/ep01_720p.mp4"))
+
+        // Reject blocked Sec-Fetch-Dest
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "image")
+            )
+        )
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01.m3u8",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "document")
+            )
+        )
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "script")
+            )
+        )
+
+        // Reject Accept image/html on non-manifest URLs
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Accept" to "image/webp,image/*;q=0.8")
+            )
+        )
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Accept" to "text/html,application/xhtml+xml")
+            )
+        )
+
+        // Reject extension embedded inside query redirect value
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://tracker.example/log?redirect=https://cdn.example/video.m3u8",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null
+            )
+        )
+
+        // Reject preview/ad paths even on known CDN patterns
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.b-cdn.net/poster/cover_720p.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null
+            )
+        )
+        assertNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.b-cdn.net/preroll/ad_1080p.m3u8",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null
+            )
+        )
+
+        // Keep legitimate HLS, DASH, and MP4 streams with empty/video Sec-Fetch-Dest
+        assertNotNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/hls/master.m3u8",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "empty")
+            )
+        )
+        assertNotNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/dash/manifest.mpd",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "empty")
+            )
+        )
+        assertNotNull(
+            MediaExtractor.classifyInterceptedUrl(
+                requestUrl = "https://cdn.example.org/movies/ep01_720p.mp4",
+                pageUrl = "https://example.org/watch",
+                pageTitle = "Watch",
+                userAgent = null,
+                cookie = null,
+                requestHeaders = mapOf("Sec-Fetch-Dest" to "video")
+            )
+        )
+    }
 }
+
 
