@@ -38,11 +38,12 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
         referer: String? = null,
         cookie: String? = null,
         suggestedFileName: String? = null,
-        suggestedMimeType: String? = null
+        suggestedMimeType: String? = null,
+        customHeaders: Map<String, String> = emptyMap()
     ): ProbeResult = withContext(Dispatchers.IO) {
         val ua = userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
 
-        // HLS playlists cannot be probed by single Range size; return clean metadata immediately
+        // HLS / DASH manifests cannot be probed by single Range size; return clean metadata immediately
         val lower = url.lowercase().substringBefore('?')
         if (lower.endsWith(".m3u8") || suggestedMimeType?.contains("mpegurl", ignoreCase = true) == true) {
             val baseName = suggestedFileName?.takeIf { it.isNotBlank() }
@@ -53,6 +54,19 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                 contentLength = -1L,
                 supportsRanges = true,
                 mimeType = "application/vnd.apple.mpegurl",
+                etag = null,
+                isSuccess = true
+            )
+        }
+        if (lower.endsWith(".mpd") || suggestedMimeType?.contains("dash+xml", ignoreCase = true) == true) {
+            val baseName = suggestedFileName?.takeIf { it.isNotBlank() }
+                ?: "video_${System.currentTimeMillis()}.mp4"
+            return@withContext ProbeResult(
+                resolvedUrl = url,
+                fileName = Formatters.sanitizeFileName(baseName, "video/mp4"),
+                contentLength = -1L,
+                supportsRanges = true,
+                mimeType = "application/dash+xml",
                 etag = null,
                 isSuccess = true
             )
@@ -149,11 +163,17 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                 val req = Request.Builder()
                     .url(url)
                     .head()
-                    .header("User-Agent", ua)
                     .apply {
-                        if (!ref.isNullOrBlank()) header("Referer", ref)
-                        if (!org.isNullOrBlank()) header("Origin", org)
-                        if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                        RequestHeadersUtil.applyHeaders(
+                            builder = this,
+                            userAgent = ua,
+                            referer = ref,
+                            cookie = cookie,
+                            customHeaders = customHeaders,
+                            originOverride = org,
+                            includeReferer = !ref.isNullOrBlank(),
+                            includeOrigin = !org.isNullOrBlank()
+                        )
                     }
                     .build()
                 client.newCall(req).execute().use { resp ->
@@ -196,13 +216,18 @@ class LinkProbe(private val client: OkHttpClient = defaultClient()) {
                 val req = Request.Builder()
                     .url(url)
                     .get()
-                    .header("User-Agent", ua)
-                    .header("Range", "bytes=0-4095")
-                    .header("Accept", "*/*")
                     .apply {
-                        if (!ref.isNullOrBlank()) header("Referer", ref)
-                        if (!org.isNullOrBlank()) header("Origin", org)
-                        if (!cookie.isNullOrBlank()) header("Cookie", cookie)
+                        RequestHeadersUtil.applyHeaders(
+                            builder = this,
+                            userAgent = ua,
+                            referer = ref,
+                            cookie = cookie,
+                            customHeaders = customHeaders,
+                            originOverride = org,
+                            includeReferer = !ref.isNullOrBlank(),
+                            includeOrigin = !org.isNullOrBlank()
+                        )
+                        header("Range", "bytes=0-4095")
                     }
                     .build()
                 client.newCall(req).execute().use { resp ->

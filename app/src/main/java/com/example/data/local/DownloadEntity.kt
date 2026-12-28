@@ -24,6 +24,7 @@ data class DownloadEntity(
     val userAgent: String? = null,
     val referer: String? = null,
     val cookie: String? = null,
+    val customHeadersJson: String? = null,
     val extractAudioOnly: Boolean = false,
     val secondaryAudioUrl: String? = null,
     val sourcePageUrl: String? = null,

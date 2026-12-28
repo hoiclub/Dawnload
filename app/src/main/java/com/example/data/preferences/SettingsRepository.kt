@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.ui.theme.AppLanguage
@@ -24,6 +25,7 @@ enum class DownloadFolderMode {
 data class UserSettings(
     val defaultThreads: Int = 8,
     val maxConcurrentDownloads: Int = 3,
+    val speedLimitBytesPerSec: Long = 0L,
     val autoCatchClipboard: Boolean = true,
     val autoSniffBrowserMedia: Boolean = true,
     val adBlockEnabled: Boolean = true,
@@ -40,6 +42,7 @@ class SettingsRepository(private val context: Context) {
     private object Keys {
         val DEFAULT_THREADS = intPreferencesKey("default_threads")
         val MAX_CONCURRENT = intPreferencesKey("max_concurrent_downloads")
+        val SPEED_LIMIT_BPS = longPreferencesKey("speed_limit_bytes_per_sec")
         val AUTO_CATCH_CLIPBOARD = booleanPreferencesKey("auto_catch_clipboard")
         val AUTO_SNIFF_MEDIA = booleanPreferencesKey("auto_sniff_browser_media")
         val AD_BLOCK_ENABLED = booleanPreferencesKey("ad_block_enabled")
@@ -64,6 +67,7 @@ class SettingsRepository(private val context: Context) {
         UserSettings(
             defaultThreads = (prefs[Keys.DEFAULT_THREADS] ?: 8).coerceIn(1, 16),
             maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT] ?: 3).coerceIn(1, 5),
+            speedLimitBytesPerSec = (prefs[Keys.SPEED_LIMIT_BPS] ?: 0L).coerceAtLeast(0L),
             autoCatchClipboard = prefs[Keys.AUTO_CATCH_CLIPBOARD] ?: true,
             autoSniffBrowserMedia = prefs[Keys.AUTO_SNIFF_MEDIA] ?: true,
             adBlockEnabled = prefs[Keys.AD_BLOCK_ENABLED] ?: true,
@@ -86,6 +90,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setMaxConcurrentDownloads(count: Int) {
         context.dataStore.edit { it[Keys.MAX_CONCURRENT] = count.coerceIn(1, 5) }
+    }
+
+    suspend fun setSpeedLimitBytesPerSec(bytesPerSec: Long) {
+        context.dataStore.edit { it[Keys.SPEED_LIMIT_BPS] = bytesPerSec.coerceAtLeast(0L) }
     }
 
     suspend fun setAutoCatchClipboard(enabled: Boolean) {

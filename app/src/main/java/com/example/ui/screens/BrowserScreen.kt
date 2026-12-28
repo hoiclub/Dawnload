@@ -96,6 +96,7 @@ import com.example.data.local.DownloadEntity
 import com.example.engine.AdBlocker
 import com.example.engine.DetectedMediaItem
 import com.example.engine.MediaExtractor
+import com.example.engine.RequestHeadersUtil
 import com.example.ui.components.BrowserHistorySheet
 import com.example.ui.components.MediaQualitySheet
 import com.example.ui.theme.EmeraldSpeedBright
@@ -162,7 +163,8 @@ fun BrowserScreen(
         contentLength: Long,
         userAgent: String?,
         referer: String?,
-        cookie: String?
+        cookie: String?,
+        customHeadersJson: String?
     ) -> Unit,
     onMediaDetected: (List<DetectedMediaItem>) -> Unit,
     onNetworkMediaSniffed: (DetectedMediaItem, String) -> Unit = { item, _ -> onMediaDetected(listOf(item)) },
@@ -276,7 +278,8 @@ fun BrowserScreen(
                     contentLength,
                     userAgent,
                     currentUrl,
-                    cookie
+                    cookie,
+                    null
                 )
             }
 
@@ -381,6 +384,9 @@ fun BrowserScreen(
                     if (!MediaExtractor.isLikelyWebPageUrl(reqUrl) && UrlExtractor.looksLikeDownloadableUrl(reqUrl)) {
                         val guessedName = URLUtil.guessFileName(reqUrl, null, null)
                         val cookie = runCatching { CookieManager.getInstance().getCookie(reqUrl) }.getOrNull()
+                        val customHeadersJson = RequestHeadersUtil.toJson(
+                            RequestHeadersUtil.filterCapturableHeaders(request.requestHeaders.orEmpty())
+                        )
                         latestOnInterceptDownload(
                             reqUrl,
                             guessedName,
@@ -388,7 +394,8 @@ fun BrowserScreen(
                             -1L,
                             view?.settings?.userAgentString,
                             currentUrl,
-                            cookie
+                            cookie,
+                            customHeadersJson
                         )
                         return true
                     }

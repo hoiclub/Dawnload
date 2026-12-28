@@ -17,6 +17,7 @@ import com.example.engine.LiveTaskTelemetry
 import com.example.engine.MediaExtractor
 import com.example.engine.MediaPlatform
 import com.example.engine.RefreshLinkOutcome
+import com.example.engine.RequestHeadersUtil
 import com.example.engine.YouTubeExtractor
 import com.example.BuildConfig
 import com.example.ui.theme.AppLanguage
@@ -42,8 +43,16 @@ import kotlinx.coroutines.launch
 enum class DownloadFilter(val labelVi: String) {
     ALL("Tất cả"),
     ACTIVE("Đang tải"),
+    PAUSED("Tạm dừng"),
     COMPLETED("Hoàn tất"),
-    PAUSED("Tạm dừng")
+    FAILED("Lỗi")
+}
+
+enum class DownloadSort {
+    NEWEST,
+    STATUS,
+    NAME,
+    SIZE
 }
 
 enum class LinkSource(val labelVi: String) {
@@ -71,6 +80,7 @@ data class AddDownloadDraft(
     val userAgent: String? = null,
     val referer: String? = null,
     val cookie: String? = null,
+    val customHeadersJson: String? = null,
     val source: LinkSource = LinkSource.MANUAL,
     val extractAudioOnly: Boolean = false,
     val secondaryAudioUrl: String? = null,
@@ -86,6 +96,7 @@ data class DownloadsUiState(
     val activeCount: Int = 0,
     val completedCount: Int = 0,
     val selectedFilter: DownloadFilter = DownloadFilter.ALL,
+    val selectedSort: DownloadSort = DownloadSort.NEWEST,
     val selectedCategory: FileCategory = FileCategory.ALL,
     val searchQuery: String = "",
     val settings: UserSettings = UserSettings()
@@ -99,6 +110,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
     private val engine = app.downloadEngine
 
     private val selectedFilter = MutableStateFlow(DownloadFilter.ALL)
+    private val selectedSort = MutableStateFlow(DownloadSort.NEWEST)
     private val selectedCategory = MutableStateFlow(FileCategory.ALL)
     private val searchQuery = MutableStateFlow("")
 
@@ -166,6 +178,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         engine.liveTelemetry,
         engine.totalSpeed,
         selectedFilter,
+        selectedSort,
         selectedCategory,
         searchQuery,
         settingsRepository.settingsFlow
@@ -176,9 +189,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         val telemetry = values[1] as Map<Long, LiveTaskTelemetry>
         val totalSpeed = values[2] as Long
         val filter = values[3] as DownloadFilter
-        val category = values[4] as FileCategory
-        val query = values[5] as String
-        val userSettings = values[6] as UserSettings
+        val sort = values[4] as DownloadSort
+        val category = values[5] as FileCategory
+        val query = values[6] as String
+        val userSettings = values[7] as UserSettings
 
         val activeCount = allItems.count {
             it.task.status == DownloadStatus.DOWNLOADING ||
@@ -195,9 +209,9 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                     DownloadStatus.CONNECTING,
                     DownloadStatus.QUEUED
                 )
+                DownloadFilter.PAUSED -> item.task.status == DownloadStatus.PAUSED
                 DownloadFilter.COMPLETED -> item.task.status == DownloadStatus.COMPLETED
-                DownloadFilter.PAUSED -> item.task.status in setOf(
-                    DownloadStatus.PAUSED,
+                DownloadFilter.FAILED -> item.task.status in setOf(
                     DownloadStatus.FAILED,
                     DownloadStatus.CANCELED
                 )
@@ -209,13 +223,30 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             statusMatches && categoryMatches && queryMatches
         }
 
+        val sorted = when (sort) {
+            DownloadSort.NEWEST -> filtered.sortedByDescending { it.task.createdAt }
+            DownloadSort.STATUS -> filtered.sortedWith(
+                compareBy<DownloadWithSegments> { item ->
+                    when (item.task.status) {
+                        DownloadStatus.DOWNLOADING, DownloadStatus.CONNECTING, DownloadStatus.QUEUED -> 0
+                        DownloadStatus.PAUSED -> 1
+                        DownloadStatus.COMPLETED -> 2
+                        DownloadStatus.FAILED, DownloadStatus.CANCELED -> 3
+                    }
+                }.thenByDescending { it.task.createdAt }
+            )
+            DownloadSort.NAME -> filtered.sortedBy { it.task.fileName.lowercase() }
+            DownloadSort.SIZE -> filtered.sortedByDescending { it.task.totalBytes }
+        }
+
         DownloadsUiState(
-            items = filtered,
+            items = sorted,
             liveTelemetry = telemetry,
             totalSpeedBytesPerSec = totalSpeed,
             activeCount = activeCount,
             completedCount = completedCount,
             selectedFilter = filter,
+            selectedSort = sort,
             selectedCategory = category,
             searchQuery = query,
             settings = userSettings
@@ -244,6 +275,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun setFilter(filter: DownloadFilter) {
         selectedFilter.value = filter
+    }
+
+    fun setSortOrder(sort: DownloadSort) {
+        selectedSort.value = sort
     }
 
     fun setCategory(category: FileCategory) {
@@ -400,6 +435,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         userAgent: String? = null,
         referer: String? = null,
         cookie: String? = null,
+        customHeadersJson: String? = null,
         extractAudioOnly: Boolean = false,
         secondaryAudioUrl: String? = null,
         sourcePageUrl: String? = null
@@ -423,6 +459,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             userAgent = userAgent,
             referer = referer,
             cookie = cookie,
+            customHeadersJson = customHeadersJson,
             source = source,
             extractAudioOnly = extractAudioOnly,
             secondaryAudioUrl = secondaryAudioUrl,
@@ -433,7 +470,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             if (YouTubeExtractor.extractVideoId(initialUrl) != null) {
                 extractAndShowStandaloneYouTube(initialUrl)
             } else {
-                probeDraftUrl(initialUrl, userAgent, referer, cookie, suggestedFileName, suggestedMimeType)
+                probeDraftUrl(initialUrl, userAgent, referer, cookie, customHeadersJson, suggestedFileName, suggestedMimeType)
             }
         }
     }
@@ -478,7 +515,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             extractAndShowStandaloneYouTube(trimmed)
             return
         }
-        probeDraftUrl(trimmed, draft.userAgent, draft.referer, draft.cookie, null, null)
+        probeDraftUrl(trimmed, draft.userAgent, draft.referer, draft.cookie, draft.customHeadersJson, null, null)
     }
 
     private fun probeDraftUrl(
@@ -486,13 +523,22 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         userAgent: String?,
         referer: String?,
         cookie: String?,
+        customHeadersJson: String?,
         suggestedFileName: String?,
         suggestedMimeType: String?
     ) {
         probeJob?.cancel()
         _addDownloadDraft.update { it?.copy(isProbing = true, probeError = null) }
         probeJob = viewModelScope.launch {
-            val result = engine.probeUrl(url, userAgent, referer, cookie, suggestedFileName, suggestedMimeType)
+            val result = engine.probeUrl(
+                url = url,
+                userAgent = userAgent,
+                referer = referer,
+                cookie = cookie,
+                suggestedFileName = suggestedFileName,
+                suggestedMimeType = suggestedMimeType,
+                customHeaders = RequestHeadersUtil.fromJson(customHeadersJson)
+            )
             _addDownloadDraft.update { current ->
                 if (current == null) return@update null
                 current.copy(
@@ -545,7 +591,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             cookie = draft.cookie,
             extractAudioOnly = draft.extractAudioOnly,
             secondaryAudioUrl = draft.secondaryAudioUrl,
-            sourcePageUrl = draft.sourcePageUrl
+            sourcePageUrl = draft.sourcePageUrl,
+            customHeadersJson = draft.customHeadersJson
         )
         _addDownloadDraft.value = null
         _clipboardCandidateUrl.value = null
@@ -568,7 +615,8 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             cookie = item.cookie,
             extractAudioOnly = item.extractAudioFromVideo,
             secondaryAudioUrl = item.companionAudioUrl,
-            sourcePageUrl = item.sourcePageUrl
+            sourcePageUrl = item.sourcePageUrl,
+            customHeadersJson = item.customHeadersJson
         )
         _snackbarMessage.value = "${str.msgDownloadAdded} \"$finalName\" (${item.qualityLabel} • $defaultThreads ${str.threadsWord})"
     }
@@ -583,6 +631,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
             userAgent = item.userAgent,
             referer = item.referer,
             cookie = item.cookie,
+            customHeadersJson = item.customHeadersJson,
             extractAudioOnly = item.extractAudioFromVideo,
             secondaryAudioUrl = item.companionAudioUrl,
             sourcePageUrl = item.sourcePageUrl
@@ -687,7 +736,14 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                         companionAudioUrl = primary.companionAudioUrl ?: prev.companionAudioUrl,
                         companionAudioMime = primary.companionAudioMime ?: prev.companionAudioMime,
                         companionAudioSize = maxOf(primary.companionAudioSize, prev.companionAudioSize),
-                        companionAudioUserAgent = primary.companionAudioUserAgent ?: prev.companionAudioUserAgent
+                        companionAudioUserAgent = primary.companionAudioUserAgent ?: prev.companionAudioUserAgent,
+                        cookie = primary.cookie?.takeIf { it.isNotBlank() } ?: prev.cookie ?: item.cookie,
+                        referer = primary.referer?.takeIf { it.isNotBlank() } ?: prev.referer ?: item.referer,
+                        userAgent = primary.userAgent?.takeIf { it.isNotBlank() } ?: prev.userAgent ?: item.userAgent,
+                        customHeaders = RequestHeadersUtil.mergeHeaders(
+                            RequestHeadersUtil.mergeHeaders(prev.customHeaders, item.customHeaders),
+                            primary.customHeaders
+                        )
                     )
                 }
                 merged[mergedItem.uniqueKey] = mergedItem
@@ -777,7 +833,7 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
         }
 
         // Expand MPEG-DASH (.mpd) manifests asynchronously into multi-quality video + audio variants
-        filteredIncoming.filter { it.isDash }.forEach { dash ->
+        filteredIncoming.filter { it.isDash && !it.url.contains("#dash_rep=") }.forEach { dash ->
             if (expandedDashUrls.add(dash.url)) {
                 viewModelScope.launch {
                     val variants = engine.expandDashVariants(dash)
@@ -937,12 +993,25 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
                 secondaryAudioUrl = item.companionAudioUrl,
                 extractAudioOnly = item.extractAudioFromVideo,
                 mimeType = item.mimeType,
-                sourcePageUrl = item.sourcePageUrl
+                sourcePageUrl = item.sourcePageUrl,
+                customHeadersJson = item.customHeadersJson
             )
             _snackbarMessage.value = if (result.isSuccess) {
                 str.msgLinkReplacedResumed
             } else {
                 result.exceptionOrNull()?.localizedMessage ?: str.msgLinkReplaceFailed
+            }
+        }
+    }
+
+    fun renameTask(taskId: Long, newName: String) {
+        val str = stringsForLanguage(settings.value.language)
+        viewModelScope.launch {
+            val result = engine.renameTask(taskId, newName)
+            result.onSuccess { renamed ->
+                _snackbarMessage.value = "${str.msgFileRenamed} $renamed"
+            }.onFailure { err ->
+                _snackbarMessage.value = err.localizedMessage ?: str.msgRenameFailed
             }
         }
     }
@@ -953,6 +1022,10 @@ class DownloadViewModel(application: Application) : AndroidViewModel(application
 
     fun setMaxConcurrentDownloads(count: Int) {
         viewModelScope.launch { settingsRepository.setMaxConcurrentDownloads(count) }
+    }
+
+    fun setSpeedLimitBytesPerSec(bytesPerSec: Long) {
+        viewModelScope.launch { settingsRepository.setSpeedLimitBytesPerSec(bytesPerSec) }
     }
 
     fun setAutoCatchClipboard(enabled: Boolean) {

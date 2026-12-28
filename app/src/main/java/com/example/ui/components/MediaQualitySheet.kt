@@ -22,10 +22,13 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -345,6 +348,14 @@ private fun MediaQualityRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    Text(
+                        text = "${strings.suggestedFileLabel}: ${item.suggestedFileName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     if (item.extractAudioFromVideo) {
                         Text(
                             text = strings.audioOnlyCardHint,
@@ -368,7 +379,7 @@ private fun MediaQualityRow(
                 }
             }
 
-            // Explicit metadata row beside every option: Quality, Duration, File Size
+            // Explicit metadata row beside every option: Quality, Bitrate, Duration, File Size, MP4 output, Context
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -379,6 +390,19 @@ private fun MediaQualityRow(
                     value = qualityValue,
                     accent = badgeColor
                 )
+                if (item.bitrateBps > 0L) {
+                    val bitrateText = if (item.bitrateBps >= 1_000_000L) {
+                        String.format(java.util.Locale.US, "%.1f Mbps", item.bitrateBps / 1_000_000.0)
+                    } else {
+                        "${item.bitrateBps / 1000L} kbps"
+                    }
+                    MetadataPill(
+                        icon = Icons.Rounded.Speed,
+                        label = strings.bitrateLabelTitle,
+                        value = bitrateText,
+                        accent = CobaltBright
+                    )
+                }
                 MetadataPill(
                     icon = Icons.Rounded.Schedule,
                     label = strings.durationLabel,
@@ -391,6 +415,55 @@ private fun MediaQualityRow(
                     value = sizeValue,
                     accent = MaterialTheme.colorScheme.primary
                 )
+                if (!item.isAudioOnly && item.suggestedFileName.endsWith(".mp4", ignoreCase = true)) {
+                    Surface(
+                        color = EmeraldSpeedBright.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Movie,
+                                contentDescription = null,
+                                tint = EmeraldSpeedBright,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = strings.mp4OutputBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = EmeraldSpeedBright
+                            )
+                        }
+                    }
+                }
+                item.contextBadges.forEach { badge ->
+                    Surface(
+                        color = CobaltBright.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = CobaltBright,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = badge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CobaltBright
+                            )
+                        }
+                    }
+                }
             }
         }
     }

@@ -363,7 +363,7 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                             onRecordHistory = viewModel::recordBrowserHistory,
                             onDeleteHistoryEntry = viewModel::deleteHistoryEntry,
                             onClearHistory = viewModel::clearBrowserHistory,
-                            onInterceptDownload = { url, fileName, mime, len, ua, referer, cookie ->
+                            onInterceptDownload = { url, fileName, mime, len, ua, referer, cookie, customHeadersJson ->
                                 viewModel.openAddDownloadSheet(
                                     initialUrl = url,
                                     source = LinkSource.INTERNAL_BROWSER,
@@ -372,7 +372,8 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                                     suggestedLength = len,
                                     userAgent = ua,
                                     referer = referer,
-                                    cookie = cookie
+                                    cookie = cookie,
+                                    customHeadersJson = customHeadersJson
                                 )
                             },
                             onMediaDetected = viewModel::recordDetectedMedia,
@@ -408,6 +409,7 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                                 onAcceptClipboard = viewModel::acceptClipboardCandidate,
                                 onDismissClipboard = viewModel::dismissClipboardCandidate,
                                 onFilterSelected = viewModel::setFilter,
+                                onSortSelected = viewModel::setSortOrder,
                                 onCategorySelected = viewModel::setCategory,
                                 onSearchQueryChange = viewModel::setSearchQuery,
                                 onPauseTask = viewModel::pauseTask,
@@ -454,6 +456,7 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
                                 onShowMessage = viewModel::showMessage,
                                 onDefaultThreadsChange = viewModel::setDefaultThreads,
                                 onMaxConcurrentChange = viewModel::setMaxConcurrentDownloads,
+                                onSpeedLimitChange = viewModel::setSpeedLimitBytesPerSec,
                                 onAutoCatchClipboardChange = viewModel::setAutoCatchClipboard,
                                 onAutoSniffMediaChange = viewModel::setAutoSniffBrowserMedia,
                                 onAdBlockChange = viewModel::setAdBlockEnabled,
@@ -536,6 +539,7 @@ private fun DownloadAppRoot(viewModel: DownloadViewModel) {
             },
             onRefreshLink = viewModel::refreshTaskLink,
             onReplaceLink = viewModel::openReplaceLinkDialog,
+            onRename = viewModel::renameTask,
             onDelete = { task, deleteFile ->
                 viewModel.deleteTask(task, deleteFile)
             },

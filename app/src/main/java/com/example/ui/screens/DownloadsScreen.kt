@@ -21,8 +21,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPasteGo
@@ -37,9 +39,12 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -80,6 +85,7 @@ import com.example.ui.theme.EmeraldSpeedBright
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalAppStrings
 import com.example.ui.viewmodel.DownloadFilter
+import com.example.ui.viewmodel.DownloadSort
 import com.example.ui.viewmodel.DownloadsUiState
 import com.example.util.Formatters
 
@@ -90,6 +96,7 @@ fun DownloadsScreen(
     onAcceptClipboard: () -> Unit,
     onDismissClipboard: () -> Unit,
     onFilterSelected: (DownloadFilter) -> Unit,
+    onSortSelected: (DownloadSort) -> Unit,
     onCategorySelected: (FileCategory) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onPauseTask: (Long) -> Unit,
@@ -107,12 +114,14 @@ fun DownloadsScreen(
 ) {
     val strings = LocalAppStrings.current
     var showSearch by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier.fillMaxSize()
     ) {
         TelemetryHeaderCard(
             totalSpeedBytesPerSec = uiState.totalSpeedBytesPerSec,
+            speedLimitBytesPerSec = uiState.settings.speedLimitBytesPerSec,
             activeCount = uiState.activeCount,
             completedCount = uiState.completedCount,
             defaultThreads = uiState.settings.defaultThreads,
@@ -155,14 +164,61 @@ fun DownloadsScreen(
 
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            item {
+                Box {
+                    val sortText = when (uiState.selectedSort) {
+                        DownloadSort.NEWEST -> strings.sortNewest
+                        DownloadSort.STATUS -> strings.sortStatus
+                        DownloadSort.NAME -> strings.sortName
+                        DownloadSort.SIZE -> strings.sortSize
+                    }
+                    AssistChip(
+                        onClick = { showSortMenu = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Sort,
+                                contentDescription = strings.sortLabel,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = { Text(sortText) },
+                        modifier = Modifier.testTag("sort_menu_button")
+                    )
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false }
+                    ) {
+                        DownloadSort.entries.forEach { sortOption ->
+                            val itemLabel = when (sortOption) {
+                                DownloadSort.NEWEST -> strings.sortNewest
+                                DownloadSort.STATUS -> strings.sortStatus
+                                DownloadSort.NAME -> strings.sortName
+                                DownloadSort.SIZE -> strings.sortSize
+                            }
+                            DropdownMenuItem(
+                                text = { Text(itemLabel) },
+                                trailingIcon = if (uiState.selectedSort == sortOption) {
+                                    { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                                } else null,
+                                onClick = {
+                                    showSortMenu = false
+                                    onSortSelected(sortOption)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             items(DownloadFilter.entries) { filter ->
                 val label = when (filter) {
                     DownloadFilter.ALL -> strings.filterAll
                     DownloadFilter.ACTIVE -> strings.filterActive
-                    DownloadFilter.COMPLETED -> strings.filterCompleted
                     DownloadFilter.PAUSED -> strings.filterPaused
+                    DownloadFilter.COMPLETED -> strings.filterCompleted
+                    DownloadFilter.FAILED -> strings.filterFailed
                 }
                 FilterChip(
                     selected = uiState.selectedFilter == filter,
@@ -239,6 +295,7 @@ fun DownloadsScreen(
 @Composable
 private fun TelemetryHeaderCard(
     totalSpeedBytesPerSec: Long,
+    speedLimitBytesPerSec: Long,
     activeCount: Int,
     completedCount: Int,
     defaultThreads: Int,
@@ -292,12 +349,31 @@ private fun TelemetryHeaderCard(
                             )
                         }
                         Column {
-                            Text(
-                                text = Formatters.formatSpeed(totalSpeedBytesPerSec),
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = Formatters.formatSpeed(totalSpeedBytesPerSec),
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (speedLimitBytesPerSec > 0L) {
+                                    Surface(
+                                        color = AmberWarning.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "${strings.speedLimitActiveBadge}: ${Formatters.formatSpeed(speedLimitBytesPerSec)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            color = AmberWarning,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = "$activeCount ${strings.activeRunning} • $completedCount ${strings.completedCountLabel} • $defaultThreads ${strings.defaultThreadsShort}",
                                 style = MaterialTheme.typography.bodySmall,

@@ -82,6 +82,7 @@ import com.example.update.AppUpdater
 import com.example.update.UpdateState
 import com.example.util.BatteryOptimizationHelper
 import com.example.util.FileOpener
+import com.example.util.Formatters
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -95,6 +96,7 @@ fun SettingsScreen(
     onShowMessage: (String) -> Unit = {},
     onDefaultThreadsChange: (Int) -> Unit,
     onMaxConcurrentChange: (Int) -> Unit,
+    onSpeedLimitChange: (Long) -> Unit = {},
     onAutoCatchClipboardChange: (Boolean) -> Unit,
     onAutoSniffMediaChange: (Boolean) -> Unit,
     onAdBlockChange: (Boolean) -> Unit,
@@ -213,6 +215,56 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                HorizontalDivider()
+
+                val limitMb = (settings.speedLimitBytesPerSec / (1024f * 1024f)).coerceIn(0f, 20f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(strings.speedLimitTitle, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = if (settings.speedLimitBytesPerSec <= 0L) {
+                            strings.speedLimitUnlimited
+                        } else {
+                            Formatters.formatSpeed(settings.speedLimitBytesPerSec)
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                val speedPresets = listOf(
+                    0L to strings.speedLimitUnlimited,
+                    512L * 1024L to "512 KB/s",
+                    1024L * 1024L to "1 MB/s",
+                    2L * 1024L * 1024L to "2 MB/s",
+                    5L * 1024L * 1024L to "5 MB/s",
+                    10L * 1024L * 1024L to "10 MB/s"
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    speedPresets.forEach { (bps, label) ->
+                        FilterChip(
+                            selected = settings.speedLimitBytesPerSec == bps,
+                            onClick = { onSpeedLimitChange(bps) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("speed_limit_chip_$bps")
+                        )
+                    }
+                }
+                Slider(
+                    value = limitMb,
+                    onValueChange = { mb ->
+                        val roundedMb = mb.roundToInt()
+                        onSpeedLimitChange(roundedMb * 1024L * 1024L)
+                    },
+                    valueRange = 0f..20f,
+                    steps = 19,
+                    modifier = Modifier.testTag("settings_speed_limit_slider")
+                )
             }
         }
 

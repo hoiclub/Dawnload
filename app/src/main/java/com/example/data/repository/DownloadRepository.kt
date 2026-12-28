@@ -81,6 +81,15 @@ class DownloadRepository(
     suspend fun updateSegmentProgress(segmentId: Long, downloadedBytes: Long, isCompleted: Boolean) =
         dao.updateSegmentProgress(segmentId, downloadedBytes, isCompleted)
 
+    suspend fun renameDownload(
+        taskId: Long,
+        fileName: String,
+        localFilePath: String,
+        category: com.example.data.model.FileCategory
+    ) = dao.renameDownload(taskId, fileName, localFilePath, category)
+
+    suspend fun updatePublicUri(taskId: Long, publicUri: String?) = dao.updatePublicUri(taskId, publicUri)
+
     suspend fun deleteDownload(task: DownloadEntity, deleteFile: Boolean) {
         if (deleteFile && task.localFilePath.isNotBlank()) {
             runCatching { File(task.localFilePath).delete() }

@@ -73,6 +73,17 @@ interface DownloadDao {
         publicUri: String?
     )
 
+    @Query("UPDATE downloads SET fileName = :fileName, localFilePath = :localFilePath, category = :category WHERE id = :taskId")
+    suspend fun renameDownload(
+        taskId: Long,
+        fileName: String,
+        localFilePath: String,
+        category: com.example.data.model.FileCategory
+    )
+
+    @Query("UPDATE downloads SET publicUri = :publicUri WHERE id = :taskId")
+    suspend fun updatePublicUri(taskId: Long, publicUri: String?)
+
     @Query("DELETE FROM downloads WHERE id = :taskId")
     suspend fun deleteDownloadById(taskId: Long)
 

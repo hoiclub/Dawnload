@@ -599,5 +599,175 @@ class ExampleUnitTest {
         assertFalse("Unexpected mangled Gc__Auto in $fileName", fileName.contains("Gc__Auto"))
         assertTrue(fileName.endsWith(".mp4"))
     }
+
+    @Test
+    fun `request headers util filters hop by hop keeps auth and summarizes badges`() {
+        val raw = mapOf(
+            "Host" to "cdn.example.com",
+            "Range" to "bytes=0-100",
+            "Connection" to "keep-alive",
+            "User-Agent" to "Mozilla/5.0",
+            "Cookie" to "sid=abc",
+            "Referer" to "https://site.example.com/watch",
+            "Authorization" to "Bearer secret123",
+            "Origin" to "https://site.example.com",
+            "X-Session-Token" to "tok_xyz",
+            "Bad\r\nHeader" to "nope"
+        )
+        val filtered = com.example.engine.RequestHeadersUtil.filterCapturableHeaders(raw)
+        assertFalse(filtered.containsKey("Host"))
+        assertFalse(filtered.containsKey("Range"))
+        assertFalse(filtered.containsKey("Connection"))
+        assertFalse(filtered.containsKey("User-Agent"))
+        assertFalse(filtered.containsKey("Cookie"))
+        assertFalse(filtered.containsKey("Referer"))
+        assertFalse(filtered.containsKey("Bad\r\nHeader"))
+        assertEquals("Bearer secret123", filtered["Authorization"])
+        assertEquals("https://site.example.com", filtered["Origin"])
+        assertEquals("tok_xyz", filtered["X-Session-Token"])
+
+        val merged = com.example.engine.RequestHeadersUtil.mergeHeaders(
+            mapOf("x-token" to "old", "Origin" to "https://a.com"),
+            mapOf("X-Token" to "new")
+        )
+        assertEquals("new", merged["X-Token"])
+        assertFalse(merged.containsKey("x-token"))
+        assertEquals("https://a.com", merged["Origin"])
+
+        assertEquals(
+            "https://site.example.com:8443",
+            com.example.engine.RequestHeadersUtil.deriveOrigin("https://site.example.com:8443/player/1")
+        )
+        assertTrue(com.example.engine.RequestHeadersUtil.hasAuthHeader(filtered))
+        val badges = com.example.engine.RequestHeadersUtil.summarizeContextBadges(
+            cookie = "sid=abc",
+            referer = "https://site.example.com/watch",
+            customHeaders = filtered
+        )
+        assertTrue(badges.contains("Cookie"))
+        assertTrue(badges.contains("Auth"))
+        assertTrue(badges.contains("Referer"))
+        assertTrue(badges.contains("+1 hdr"))
+    }
+
+    @Test
+    fun `playlist parser handles hls aes128 key init map byterange and iv`() {
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"
+            #EXT-X-KEY:METHOD=AES-128,URI="keys/key.bin",IV=0x0000000000000000000000000000000F
+            #EXTINF:6.0,
+            #EXT-X-BYTERANGE:1000@720
+            main.mp4
+            #EXTINF:4.5,
+            #EXT-X-BYTERANGE:500
+            main.mp4
+            #EXT-X-KEY:METHOD=NONE
+            #EXTINF:5.5,
+            plain.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val parsed = com.example.engine.PlaylistParser.parseHlsMediaPlaylist(
+            text = mediaPlaylist,
+            baseUrlStr = "https://cdn.example.org/vod/720p/index.m3u8"
+        )
+        assertEquals(16L, parsed.totalDurationSeconds)
+        assertTrue(parsed.isEncryptedAes128)
+        assertFalse(parsed.hasUnsupportedDrm)
+        assertEquals(4, parsed.segments.size)
+
+        val initSeg = parsed.segments[0]
+        assertTrue(initSeg.isInitMap)
+        assertEquals("https://cdn.example.org/vod/720p/init.mp4", initSeg.url)
+        assertEquals("bytes=0-719", initSeg.byteRange?.toRangeHeader())
+
+        val seg1 = parsed.segments[1]
+        assertEquals("https://cdn.example.org/vod/720p/keys/key.bin", seg1.keyUrl)
+        assertEquals(10L, seg1.sequenceNumber)
+        assertEquals("bytes=720-1719", seg1.byteRange?.toRangeHeader())
+        assertEquals(0x0F.toByte(), seg1.ivBytes?.last())
+
+        val seg2 = parsed.segments[2]
+        assertEquals(11L, seg2.sequenceNumber)
+        assertEquals("bytes=1720-2219", seg2.byteRange?.toRangeHeader())
+
+        val seg3 = parsed.segments[3]
+        assertEquals(null, seg3.keyUrl)
+        assertEquals("https://cdn.example.org/vod/720p/plain.ts", seg3.url)
+
+        val seqIv = com.example.engine.PlaylistParser.buildSequenceIv(42L)
+        assertEquals(16, seqIv.size)
+        assertEquals(42.toByte(), seqIv.last())
+        val hexIv = com.example.engine.PlaylistParser.parseHexBytes("0x01")
+        assertEquals(16, hexIv.size)
+        assertEquals(1.toByte(), hexIv.last())
+    }
+
+    @Test
+    fun `playlist parser handles dash segment template and timeline with companion audio`() {
+        val mpd = """
+            <MPD mediaPresentationDuration="PT12S">
+              <Period>
+                <AdaptationSet contentType="video" mimeType="video/mp4">
+                  <SegmentTemplate timescale="1000" initialization="init_${'$'}RepresentationID${'$'}.m4s" media="chunk_${'$'}RepresentationID${'$'}_${'$'}Number%03d${'$'}.m4s" startNumber="1">
+                    <SegmentTimeline>
+                      <S t="0" d="4000" r="2"/>
+                    </SegmentTimeline>
+                  </SegmentTemplate>
+                  <Representation id="v720" width="1280" height="720" bandwidth="2000000"/>
+                  <Representation id="v480" width="854" height="480" bandwidth="1000000"/>
+                </AdaptationSet>
+                <AdaptationSet contentType="audio" mimeType="audio/mp4">
+                  <SegmentTemplate timescale="1000" initialization="init_aud.m4s" media="aud_${'$'}Number${'$'}.m4s" startNumber="1" duration="4000"/>
+                  <Representation id="a128" bandwidth="128000"/>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+
+        val parsed = com.example.engine.PlaylistParser.parseDashMpd(mpd, "https://cdn.example.org/dash/manifest.mpd")
+        assertEquals(12L, parsed.durationSeconds)
+        assertEquals(2, parsed.videoTracks.size)
+        assertEquals(1, parsed.audioTracks.size)
+
+        val v720 = parsed.videoTracks.first { it.effectiveHeight == 720 }
+        assertEquals(4, v720.segments.size) // 1 init + 3 media segments
+        assertTrue(v720.segments[0].isInit)
+        assertEquals("https://cdn.example.org/dash/init_v720.m4s", v720.segments[0].url)
+        assertEquals("https://cdn.example.org/dash/chunk_v720_001.m4s", v720.segments[1].url)
+        assertEquals("https://cdn.example.org/dash/chunk_v720_003.m4s", v720.segments[3].url)
+        assertNotNull(v720.companionAudio)
+        assertEquals("a128", v720.companionAudio?.id)
+        assertTrue(v720.estimatedSizeBytes > 0L)
+
+        val audio = parsed.audioTracks.first()
+        assertEquals(4, audio.segments.size) // 1 init + 3 duration-derived segments
+        assertEquals("https://cdn.example.org/dash/aud_3.m4s", audio.segments[3].url)
+    }
+
+    @Test
+    fun `bandwidth limiter and exponential backoff helpers`() = kotlinx.coroutines.runBlocking {
+        val limiter = com.example.engine.BandwidthLimiter(0L)
+        limiter.acquire(1024 * 1024) // unlimited should return immediately
+
+        limiter.bytesPerSecLimit = 10_000_000L
+        limiter.acquire(128) // tiny call should complete cleanly without error
+
+        assertEquals(1_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(0))
+        assertEquals(2_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(1))
+        assertEquals(4_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(2))
+        assertEquals(8_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(3))
+        assertEquals(16_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(4))
+        assertEquals(16_000L, com.example.engine.MultiThreadDownloadEngine.backoffDelayMs(99))
+
+        assertTrue(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(408))
+        assertTrue(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(429))
+        assertTrue(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(503))
+        assertFalse(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(403))
+        assertFalse(com.example.engine.MultiThreadDownloadEngine.isRetryableHttpCode(404))
+    }
 }
 

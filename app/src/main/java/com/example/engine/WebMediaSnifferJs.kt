@@ -81,7 +81,7 @@ object WebMediaSnifferJs {
                 .trim();
             }
 
-            function add(url, quality, height, mime, size, isAudio, title, duration, bitrate, compAudioUrl, compAudioMime, compAudioSize) {
+            function add(url, quality, height, mime, size, isAudio, title, duration, bitrate, compAudioUrl, compAudioMime, compAudioSize, requestHeaders) {
               if (!url || typeof url !== 'string') return;
               var clean = unescapeJsonUrl(url);
               if (clean.indexOf('//') === 0) clean = location.protocol + clean;
@@ -89,7 +89,17 @@ object WebMediaSnifferJs {
               if (isJunkUrl(clean)) return;
               clean = stripRangeParams(clean);
               var key = clean + '|' + (compAudioUrl || '');
-              if (seen[key]) return;
+              if (seen[key]) {
+                if (requestHeaders && Object.keys(requestHeaders).length > 0) {
+                  for (var ri = 0; ri < results.length; ri++) {
+                    if (results[ri].url === clean && (!results[ri].requestHeaders || Object.keys(results[ri].requestHeaders).length === 0)) {
+                      results[ri].requestHeaders = requestHeaders;
+                      break;
+                    }
+                  }
+                }
+                return;
+              }
               seen[key] = true;
               var finalDur = (isFinite(duration) && duration > 0) ? Math.round(duration) : pageDuration;
               results.push({
@@ -104,7 +114,8 @@ object WebMediaSnifferJs {
                 bitrate: (isFinite(bitrate) && bitrate > 0) ? Math.round(bitrate) : -1,
                 companionAudioUrl: compAudioUrl || '',
                 companionAudioMime: compAudioMime || '',
-                companionAudioSize: compAudioSize || -1
+                companionAudioSize: compAudioSize || -1,
+                requestHeaders: requestHeaders || {}
               });
             }
 
@@ -233,11 +244,32 @@ object WebMediaSnifferJs {
               doc.querySelectorAll('button, li, div, a').forEach(function(el) {
                 ['data-src', 'data-url', 'data-file', 'data-hls', 'data-m3u8'].forEach(function(attr) {
                   var val = el.getAttribute(attr);
-                  if (val && /\.(?:m3u8|mpd|mp4|webm)(?:\?|$)/i.test(val)) {
+                  if (val && /\.(?:m3u8|mpd|mp4|mkv|webm|mov)(?:\?|$)/i.test(val)) {
                     var lbl = (el.getAttribute('data-quality') || el.getAttribute('data-label') || el.getAttribute('data-res') || '').trim();
                     addFromSourceObj({ url: val, label: lbl, type: (attr === 'data-hls' || attr === 'data-m3u8') ? 'hls' : '' }, pageDuration);
                   }
                 });
+              });
+
+              // Scan explicit download anchor links (<a href="...mp4|mkv|zip|pdf|apk">)
+              doc.querySelectorAll('a[href]').forEach(function(a) {
+                var href = a.href || a.getAttribute('href') || '';
+                if (!href || href.indexOf('http') !== 0) return;
+                var hp = href.toLowerCase().split('?')[0].split('#')[0];
+                var mExt = hp.match(/\.(mp4|mkv|webm|mov|avi|flv|m4v|zip|rar|7z|pdf|apk|xapk|iso|epub)$/);
+                if (!mExt) return;
+                var ext = mExt[1];
+                var isDocOrArch = /^(zip|rar|7z|pdf|apk|xapk|iso|epub)$/.test(ext);
+                var labelText = (a.getAttribute('download') || a.textContent || '').replace(/\s+/g, ' ').trim().substring(0, 60);
+                var mime = isDocOrArch
+                  ? (ext === 'pdf' ? 'application/pdf' : 'application/octet-stream')
+                  : (ext === 'webm' ? 'video/webm' : (ext === 'mkv' ? 'video/x-matroska' : 'video/mp4'));
+                if (isDocOrArch) {
+                  add(href, ext.toUpperCase(), 0, mime, -1, false, labelText || pageTitle, -1, -1);
+                } else {
+                  var gq = guessQuality(href);
+                  add(href, gq[1] > 0 ? gq[0] : ext.toUpperCase(), gq[1], mime, -1, false, labelText || pageTitle, pageDuration, -1);
+                }
               });
             }
 
@@ -567,11 +599,11 @@ object WebMediaSnifferJs {
               }
             }
 
-            // 7. Report captured streams from JS fetch/XHR hook cache
+            // 7. Report captured streams from JS fetch/XHR hook cache (preserving requestHeaders!)
             if (window.__dlCapturedMedia && window.__dlCapturedMedia.length > 0) {
               for (var ci = 0; ci < window.__dlCapturedMedia.length; ci++) {
                 var item = window.__dlCapturedMedia[ci];
-                add(item.url, item.quality, item.height, item.mime, item.size, item.isAudio, item.title || pageTitle, item.duration || pageDuration, item.bitrate || -1, item.companionAudioUrl, item.companionAudioMime, item.companionAudioSize);
+                add(item.url, item.quality, item.height, item.mime, item.size, item.isAudio, item.title || pageTitle, item.duration || pageDuration, item.bitrate || -1, item.companionAudioUrl, item.companionAudioMime, item.companionAudioSize, item.requestHeaders || {});
               }
             }
 
@@ -631,7 +663,30 @@ object WebMediaSnifferJs {
               return ['Gốc / Auto', 0];
             }
 
-            function inspectNetworkResponse(reqUrl, contentType, contentLengthHeader, textGetter) {
+            function extractHeadersObj(rawHeaders) {
+              var out = {};
+              try {
+                if (!rawHeaders) return out;
+                if (typeof Headers !== 'undefined' && rawHeaders instanceof Headers) {
+                  rawHeaders.forEach(function(v, k) { if (k && v) out[k] = v; });
+                } else if (Array.isArray(rawHeaders)) {
+                  for (var hi = 0; hi < rawHeaders.length; hi++) {
+                    var pair = rawHeaders[hi];
+                    if (Array.isArray(pair) && pair.length >= 2 && pair[0] && pair[1]) {
+                      out[String(pair[0])] = String(pair[1]);
+                    }
+                  }
+                } else if (typeof rawHeaders === 'object') {
+                  Object.keys(rawHeaders).forEach(function(k) {
+                    var v = rawHeaders[k];
+                    if (k && v != null && String(v).length > 0) out[k] = String(v);
+                  });
+                }
+              } catch (e) {}
+              return out;
+            }
+
+            function inspectNetworkResponse(reqUrl, contentType, contentLengthHeader, textGetter, reqHeaders) {
               try {
                 var u = (reqUrl || '').toString();
                 if (u.indexOf('http://') !== 0 && u.indexOf('https://') !== 0) return;
@@ -639,27 +694,27 @@ object WebMediaSnifferJs {
                 var ct = (contentType || '').toLowerCase();
                 var clen = parseInt(contentLengthHeader || '', 10);
                 var pageTitle = (document.title || '').trim();
+                var hdrs = reqHeaders || {};
 
                 // 1. Direct media or manifest detected by Content-Type header (works even for extensionless URLs!)
                 if (ct.indexOf('mpegurl') !== -1 || lu.indexOf('.m3u8') !== -1) {
                   var hq = guessQ(u);
-                  recordHookMedia([{ url: u, quality: hq[1] > 0 ? (hq[0] + ' (HLS)') : 'HLS Stream', height: hq[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: hq[1] > 0 ? (hq[0] + ' (HLS)') : 'HLS Stream', height: hq[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                   return;
                 }
                 if (ct.indexOf('dash+xml') !== -1 || lu.indexOf('.mpd') !== -1) {
-                  recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                   return;
                 }
                 if (ct.indexOf('video/') === 0 && lu.indexOf('ump=1') === -1 && lu.indexOf('sabr=1') === -1) {
-                  // Ignore tiny blank/ad/tracking video clips (< 80 KB)
                   if (isFinite(clen) && clen > 0 && clen < 80000) return;
                   var vq = guessQ(u);
-                  recordHookMedia([{ url: u, quality: vq[0], height: vq[1], mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: vq[0], height: vq[1], mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                   return;
                 }
                 if (ct.indexOf('audio/') === 0 && lu.indexOf('ump=1') === -1 && lu.indexOf('sabr=1') === -1) {
                   if (isFinite(clen) && clen > 0 && clen < 30000) return;
-                  recordHookMedia([{ url: u, quality: 'Audio', height: 0, mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: true, title: pageTitle, duration: -1, bitrate: -1 }]);
+                  recordHookMedia([{ url: u, quality: 'Audio', height: 0, mime: ct.split(';')[0], size: (isFinite(clen) && clen > 0) ? clen : -1, isAudio: true, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                   return;
                 }
 
@@ -669,7 +724,7 @@ object WebMediaSnifferJs {
                   return;
                 }
 
-                // 3. Generic API JSON containing hidden HLS/DASH/MP4 video URLs (TikTok, IG, X, Reddit, Vimeo, streaming sites)
+                // 3. Generic API JSON containing hidden HLS/DASH/MP4/MKV video URLs
                 if (ct.indexOf('json') !== -1 || lu.indexOf('graphql') !== -1 || lu.indexOf('/api/') !== -1 || lu.indexOf('config') !== -1) {
                   textGetter(function(txt) {
                     if (!txt || txt.length > 400000) return;
@@ -681,23 +736,24 @@ object WebMediaSnifferJs {
                         txt.indexOf('playAddr') === -1 && txt.indexOf('hls_url') === -1 &&
                         txt.indexOf('dash_url') === -1 && txt.indexOf('fallback_url') === -1 &&
                         txt.indexOf('video_versions') === -1 && txt.indexOf('browser_native_') === -1 &&
-                        txt.indexOf('.mp4') === -1) return;
+                        txt.indexOf('.mp4') === -1 && txt.indexOf('.mkv') === -1) return;
 
                     var found = [];
-                    var rx = /https?:(?:\\\/|\/){2}[^\s"'<>\\)]*?(?:\.m3u8|\.mpd|\.mp4|\.webm)(?:\?[^\s"'<>\\)]*)?/gi;
+                    var rx = /https?:(?:\\\/|\/){2}[^\s"'<>\\)]*?(?:\.m3u8|\.mpd|\.mp4|\.mkv|\.webm)(?:\?[^\s"'<>\\)]*)?/gi;
                     var m;
                     var cnt = 0;
-                    while ((m = rx.exec(txt)) !== null && cnt < 18) {
+                    while ((m = rx.exec(txt)) !== null && cnt < 20) {
                       var cu = unescapeUrl(m[0]);
                       var cl = cu.toLowerCase();
                       if (cl.indexOf('doubleclick') !== -1 || cl.indexOf('googlesyndication') !== -1 || cl.indexOf('ump=1') !== -1 || cl.indexOf('sabr=1') !== -1) continue;
                       if (cl.indexOf('.m3u8') !== -1) {
-                        found.push({ url: cu, quality: 'HLS Stream', height: 720, mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 });
+                        found.push({ url: cu, quality: 'HLS Stream', height: 0, mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs });
                       } else if (cl.indexOf('.mpd') !== -1) {
-                        found.push({ url: cu, quality: 'DASH Stream', height: 720, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 });
+                        found.push({ url: cu, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs });
                       } else {
                         var q = guessQ(cu);
-                        found.push({ url: cu, quality: q[0], height: q[1], mime: cl.indexOf('.webm') !== -1 ? 'video/webm' : 'video/mp4', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 });
+                        var fm = cl.indexOf('.webm') !== -1 ? 'video/webm' : (cl.indexOf('.mkv') !== -1 ? 'video/x-matroska' : 'video/mp4');
+                        found.push({ url: cu, quality: q[0], height: q[1], mime: fm, size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs });
                       }
                       cnt++;
                     }
@@ -717,9 +773,9 @@ object WebMediaSnifferJs {
                     var head = txt.replace(/^\uFEFF/, '').trimStart();
                     if (head.indexOf('#EXTM3U') === 0) {
                       var hq2 = guessQ(u);
-                      recordHookMedia([{ url: u, quality: hq2[1] > 0 ? (hq2[0] + ' (HLS)') : 'HLS Stream', height: hq2[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                      recordHookMedia([{ url: u, quality: hq2[1] > 0 ? (hq2[0] + ' (HLS)') : 'HLS Stream', height: hq2[1], mime: 'application/vnd.apple.mpegurl', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                     } else if (head.length < 400000 && head.indexOf('<MPD') !== -1) {
-                      recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1 }]);
+                      recordHookMedia([{ url: u, quality: 'DASH Stream', height: 0, mime: 'application/dash+xml', size: -1, isAudio: false, title: pageTitle, duration: -1, bitrate: -1, requestHeaders: hdrs }]);
                     }
                   });
                 }
@@ -812,8 +868,19 @@ object WebMediaSnifferJs {
 
             if (window.fetch) {
               var origFetch = window.fetch;
-              window.fetch = function(input) {
+              window.fetch = function(input, init) {
                 var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                var reqHeaders = {};
+                try {
+                  if (input && typeof input === 'object' && input.headers) {
+                    var ih = extractHeadersObj(input.headers);
+                    Object.keys(ih).forEach(function(k) { reqHeaders[k] = ih[k]; });
+                  }
+                  if (init && init.headers) {
+                    var inh = extractHeadersObj(init.headers);
+                    Object.keys(inh).forEach(function(k) { reqHeaders[k] = inh[k]; });
+                  }
+                } catch (e) {}
                 var promise = origFetch.apply(this, arguments);
                 promise.then(function(resp) {
                   try {
@@ -822,7 +889,7 @@ object WebMediaSnifferJs {
                     var finalUrl = resp.url || reqUrl;
                     inspectNetworkResponse(finalUrl, ct, cl, function(cb) {
                       try { resp.clone().text().then(cb).catch(function(){}); } catch (e) {}
-                    });
+                    }, reqHeaders);
                   } catch (e) {}
                 }).catch(function() {});
                 return promise;
@@ -830,10 +897,19 @@ object WebMediaSnifferJs {
             }
 
             var origOpen = XMLHttpRequest.prototype.open;
+            var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
             var origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
               this.__dlUrl = (url || '').toString();
+              this.__dlReqHeaders = {};
               return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+              try {
+                if (!this.__dlReqHeaders) this.__dlReqHeaders = {};
+                if (name && value != null) this.__dlReqHeaders[String(name)] = String(value);
+              } catch (e) {}
+              return origSetHeader.apply(this, arguments);
             };
             XMLHttpRequest.prototype.send = function() {
               var xhr = this;
@@ -842,13 +918,14 @@ object WebMediaSnifferJs {
                   var ct = xhr.getResponseHeader('content-type') || '';
                   var cl = xhr.getResponseHeader('content-length') || '';
                   var finalUrl = xhr.responseURL || xhr.__dlUrl || '';
+                  var hdrs = xhr.__dlReqHeaders || {};
                   inspectNetworkResponse(finalUrl, ct, cl, function(cb) {
                     try {
                       if (!xhr.responseType || xhr.responseType === '' || xhr.responseType === 'text') {
                         cb(xhr.responseText || '');
                       }
                     } catch (e) {}
-                  });
+                  }, hdrs);
                 } catch (e) {}
               });
               return origSend.apply(this, arguments);

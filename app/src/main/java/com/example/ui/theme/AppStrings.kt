@@ -18,6 +18,12 @@ data class AppStrings(
     val filterActive: String,
     val filterCompleted: String,
     val filterPaused: String,
+    val filterFailed: String,
+    val sortLabel: String,
+    val sortNewest: String,
+    val sortStatus: String,
+    val sortName: String,
+    val sortSize: String,
     val catAll: String,
     val catVideo: String,
     val catAudio: String,
@@ -255,7 +261,23 @@ data class AppStrings(
     val storageOpenFolderBtn: String,
     val storageInternalLabel: String,
     val msgStorageUpdated: String,
-    val msgOpenFolderFailed: String
+    val msgOpenFolderFailed: String,
+    // Rename File
+    val renameFileBtn: String,
+    val renameDialogTitle: String,
+    val renameFileLabel: String,
+    val renameConfirmBtn: String,
+    val msgFileRenamed: String,
+    val msgRenameFailed: String,
+    // Speed Limit
+    val speedLimitTitle: String,
+    val speedLimitUnlimited: String,
+    val speedLimitActiveBadge: String,
+    // Request Context & Quality Details
+    val requestContextLabel: String,
+    val mp4OutputBadge: String,
+    val bitrateLabelTitle: String,
+    val suggestedFileLabel: String
 )
 
 val ViAppStrings = AppStrings(
@@ -267,6 +289,12 @@ val ViAppStrings = AppStrings(
     filterActive = "Đang tải",
     filterCompleted = "Hoàn tất",
     filterPaused = "Tạm dừng",
+    filterFailed = "Lỗi",
+    sortLabel = "Sắp xếp",
+    sortNewest = "Mới nhất",
+    sortStatus = "Theo trạng thái",
+    sortName = "Tên tệp (A-Z)",
+    sortSize = "Dung lượng",
     catAll = "Tất cả",
     catVideo = "Video",
     catAudio = "Âm thanh",
@@ -490,7 +518,20 @@ val ViAppStrings = AppStrings(
     storageOpenFolderBtn = "Mở thư mục",
     storageInternalLabel = "Bộ nhớ trong",
     msgStorageUpdated = "Đã đổi vị trí lưu thành:",
-    msgOpenFolderFailed = "Không mở được trình quản lý tệp trên máy"
+    msgOpenFolderFailed = "Không mở được trình quản lý tệp trên máy",
+    renameFileBtn = "Đổi tên",
+    renameDialogTitle = "Đổi tên tệp",
+    renameFileLabel = "Tên tệp mới",
+    renameConfirmBtn = "Lưu tên",
+    msgFileRenamed = "Đã đổi tên thành:",
+    msgRenameFailed = "Không thể đổi tên tệp",
+    speedLimitTitle = "Giới hạn tốc độ tải (toàn cục)",
+    speedLimitUnlimited = "Không giới hạn",
+    speedLimitActiveBadge = "Giới hạn",
+    requestContextLabel = "Ngữ cảnh phiên web",
+    mp4OutputBadge = "Xuất MP4",
+    bitrateLabelTitle = "Bitrate",
+    suggestedFileLabel = "Tên tệp gợi ý"
 )
 
 val EnAppStrings = AppStrings(
@@ -502,6 +543,12 @@ val EnAppStrings = AppStrings(
     filterActive = "Active",
     filterCompleted = "Completed",
     filterPaused = "Paused",
+    filterFailed = "Failed",
+    sortLabel = "Sort",
+    sortNewest = "Newest",
+    sortStatus = "By status",
+    sortName = "File name (A-Z)",
+    sortSize = "File size",
     catAll = "All",
     catVideo = "Video",
     catAudio = "Audio",
@@ -725,7 +772,20 @@ val EnAppStrings = AppStrings(
     storageOpenFolderBtn = "Open folder",
     storageInternalLabel = "Internal storage",
     msgStorageUpdated = "Save location changed to:",
-    msgOpenFolderFailed = "Could not open a file manager on this device"
+    msgOpenFolderFailed = "Could not open a file manager on this device",
+    renameFileBtn = "Rename",
+    renameDialogTitle = "Rename file",
+    renameFileLabel = "New file name",
+    renameConfirmBtn = "Save name",
+    msgFileRenamed = "Renamed to:",
+    msgRenameFailed = "Failed to rename file",
+    speedLimitTitle = "Global speed limit",
+    speedLimitUnlimited = "Unlimited",
+    speedLimitActiveBadge = "Limit",
+    requestContextLabel = "Request context",
+    mp4OutputBadge = "MP4 output",
+    bitrateLabelTitle = "Bitrate",
+    suggestedFileLabel = "Suggested file"
 )
 
 fun stringsForLanguage(language: AppLanguage): AppStrings = when (language) {
